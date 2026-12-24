@@ -26,6 +26,7 @@
     </div>
     <div class="activity-track" aria-hidden="true"><span></span></div>
   </section>
+  <button id="showExport" type="button" hidden>[ Show in folder ]</button>
   <details id="exportDiagnostic" class="export-diagnostic" hidden>
     <summary>Last export diagnostic</summary>
     <p class="hint">No conversation text, links or IDs. Available until the next export or page reload.</p>
@@ -64,12 +65,17 @@
         <div class="filename-field"><input id="filename" type="text" maxlength="160" placeholder="conversation" autocomplete="off" spellcheck="false" aria-describedby="filenamePreview"><span id="extension" aria-hidden="true">.md</span></div>
         <p id="filenamePreview" class="filename-preview"></p>
       </div>
+      <div class="field" id="destination">
+        <label for="subfolder">Firefox downloads</label>
+        <div class="filename-field"><input id="subfolder" type="text" maxlength="100" placeholder="Optional subfolder" autocomplete="off" spellcheck="false" aria-describedby="folderHint"></div>
+        <p id="folderHint" class="hint" hidden>Use a subfolder such as Chats/Work, or leave empty for Firefox downloads.</p>
+      </div>
       <section class="options" aria-label="Export options">
         <details id="imageOptions" class="option-group" hidden>
           <summary>Images</summary>
           <label class="check"><input id="includeUserImages" type="checkbox" checked><span>User images</span></label>
           <label class="check"><input id="includeAssistantImages" type="checkbox" checked><span>AI response images</span></label>
-          <details class="help"><summary>About images</summary><p class="hint">HTML/PDF. Large direct ChatGPT exports split into numbered parts. HTML parts save to Downloads; PDF parts are printed individually. Source details identify stored dimensions and quality; original-file equivalence is not guaranteed.</p></details>
+          <details class="help"><summary>About images</summary><p class="hint">HTML/PDF. Large direct ChatGPT exports split into numbered parts. Firefox saves HTML parts automatically. Use “Show in folder” after export. Print PDF parts individually. Source details identify stored dimensions and quality; original-file equivalence is not guaranteed.</p></details>
         </details>
         <details id="documentOptions" class="option-group">
         <summary>Document</summary>

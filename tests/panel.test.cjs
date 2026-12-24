@@ -59,6 +59,32 @@ test('an open menu restores a usable launcher after back/forward navigation',()=
   }finally{f.close();}
 });
 
+test('the same menu replaces completed progress, including before the previous timer expires', () => {
+  const f = fixture();
+  try {
+    const panel = f.w.ChatArchivePanel;
+    panel.mount();
+    f.dock().querySelector('button').click();
+    const menu = f.dock().querySelector('iframe');
+    const progress = f.w.document.createElement('div');
+    progress.className = 'chat-archive-progress';
+    panel.attach(progress);
+    for (const state of ['running', 'decision', 'running', 'done', 'running', 'error', 'running', 'done']) {
+      progress.dataset.state = state;
+      panel.layout();
+      assert.equal(f.dock().querySelector('iframe'), menu);
+      const finished = state === 'done' || state === 'error';
+      assert.equal(menu.hidden, !finished);
+      assert.equal(progress.hidden, finished);
+    }
+    progress.remove();
+    panel.layout();
+    assert.equal(menu.hidden, false);
+    panel.collapse();
+    assert.equal(f.dock().querySelector('iframe'), null);
+  } finally { f.close(); }
+});
+
 test('a dock removed by a page rerender is remounted without duplicate controls',async()=>{
   const f=fixture(),clock=FakeTimers.withGlobal(f.w).install({toFake:['setTimeout','clearTimeout','setInterval','clearInterval']});
   try{

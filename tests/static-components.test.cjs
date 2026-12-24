@@ -441,6 +441,265 @@ test('grid-item and title source stays literal in code and user messages and rej
   } finally { f.close(); }
 });
 
+test('gallery scope keeps the exact picture when another group reuses a reference', () => {
+  const f = fixture();
+  try {
+    const picture = i => ({ content_url: 'https://images.example.org/' + i + '.png' });
+    const a = ['turn0image1', 'turn0image2'], b = ['turn0image1', 'turn0image3'];
+    const result = images => ({ componentName: 'AsyncImageGroup', state: { images } });
+    const bundle = {
+      code: [a, b].map((refs, index) => '__dil.jsx(AsyncImageGroup,' + JSON.stringify({ refs, __resolutionId: 'group' + index }) + ')').join(';'),
+      appData: { opGenui: { componentResults: {
+        group0: result([picture(1), picture(2)]), group1: result([picture(3), picture(4)])
+      } } }
+    };
+    const references = [{ type: 'image_group', images: [{ ref_id: a[0], image_result: picture(5) }] }];
+    const source = [a, b].map(refs => '<AsyncImageGroup refs={' + JSON.stringify(refs) + '}/>').join('');
+    const warnings = [];
+    const data = f.w.ChatArchiveMarkdown.render(source, { allowComponents: true, references,
+      metadata: { model_dil_v2: bundle }, warn: code => warnings.push(code) });
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(Array.from(data.images, i => i.source.url), [1,2,3,4].map(i => picture(i).content_url));
+
+    const conflicting = [{ type: 'image_group', refs: a, images: [picture(6), picture(2)] }, ...references];
+    const conflict = f.w.ChatArchiveMarkdown.render(source, { allowComponents: true, references: conflicting,
+      metadata: { model_dil_v2: bundle }, warn: code => warnings.push(code) });
+    assert.deepEqual(warnings, ['IMAGE_REFERENCE_AMBIGUOUS']);
+    assert.deepEqual(Array.from(conflict.images, i => i.source.url), [2,3,4].map(i => picture(i).content_url));
+  } finally { f.close(); }
+});
+
+test('gallery scope handles per-slot resolution keys, shuffled results and explicit aliases without unrelated guesses', () => {
+  const f = fixture();
+  try {
+    const url = n => 'https://images.example.org/' + n + '.png';
+    const refs = [0,1,2,3].map(i => 'turn3image' + i);
+    const bundle = {
+      code: '__dil.jsx(AsyncImageGroup,{refs:__dilConstants["0"],__resolutionId:__dilConstants["1"]})',
+      constants: { 0: refs, 1: ['a','b','c','d'] },
+      appData: { opGenui: { componentResults: Object.fromEntries(['c','a','d','b'].map(key => [key,
+        { componentName: 'AsyncImage', state: { images: [{ content_url: url(key) }] } }])) } }
+    };
+    const references = [{ type: 'image_group', images: [
+      { image_ref_id: 'turn5image0', image_result: { content_url: url(5) } },
+      { ref_id: 'turn5image1', image_result: { content_url: url(6), thumbnail_url: url(7) } },
+      { ref_id: 'turn5image1', image_result: { content_url: url(7) } }
+    ] }, { type: 'image_group', refs: ['turn7image0', 'turn7image1'], images: [
+      { ref_id: 'turn7image1', image_result: { content_url: url(9) } },
+      { ref_id: 'turn7image0', image_result: { content_url: url(8) } }
+    ] }];
+    const source = '<AsyncImageGroup refs={' + JSON.stringify(refs) + '}/><AsyncImageGroup refs={["turn5image0","turn5image1"]}/>' +
+      '<AsyncImageGroup refs={["turn7image0","turn7image1"]}/>';
+    const data = f.w.ChatArchiveMarkdown.render(source, { allowComponents: true, references,
+      metadata: { model_dil_v2: bundle }, warn: assert.fail });
+    assert.deepEqual(Array.from(data.images, i => i.source.url), ['a','b','c','d',5,6,8,9].map(url));
+  } finally { f.close(); }
+});
+
+test('card image and link elements can be read without exposing scripts, hidden form values or raw HTML', () => {
+  const f = fixture();
+  try {
+    const warnings = [];
+    const source = '<box><Image src="https://images.example.org/one.png" alt="One"/>' +
+      '<image ref="turn7image3"/><img src="https://images.example.org/three.png" onload={run()}/>' +
+      '<link href="https://example.org/more">More</link><input type="hidden" value="PRIVATE"/>' +
+      '<script>PRIVATE</script>End</box>';
+    const references = [{ type: 'image_group', images: [{ ref_id: 'turn7image3', content_url: 'https://images.example.org/two.png' }] }];
+    const data = f.w.ChatArchiveMarkdown.render(source, { allowComponents: true, references, warn: code => warnings.push(code) });
+    assert.deepEqual(warnings, ['UNSUPPORTED_COMPONENT', 'UNSUPPORTED_COMPONENT']);
+    assert.deepEqual(Array.from(data.images, i => i.source.url), ['one','two','three'].map(n => 'https://images.example.org/' + n + '.png'));
+    assert.match(data.html, /<a href="https:\/\/example.org\/more".*More.*End/s);
+    assert.doesNotMatch(data.html, /PRIVATE|<script|<input|onload|run\(\)/);
+  } finally { f.close(); }
+});
+
+test('card refs and saved results accept the same image ID fields and preserve missing slots', () => {
+  const f = fixture();
+  try {
+    const warnings = [], url = n => 'https://images.example.org/' + n + '.png';
+    const references = [{ type: 'image_group', images: [
+      { image_ref_id: 'turn2image1', content_url: url(1) },
+      { refId: 'turn2image2', content_url: url(2) },
+      { imageRef: 'turn2image3', content_url: url(3) }
+    ] }];
+    const source = '<AsyncImageGroup refs={[{refId:"turn2image2"},{ref:"missing"},{image_ref:"turn2image1"}]}/>' +
+      '<AsyncImage image_ref_id="turn2image3"/>';
+    const data = f.w.ChatArchiveMarkdown.render(source, { allowComponents: true, references, warn: code => warnings.push(code) });
+    assert.deepEqual(warnings, ['IMAGE_REFERENCE_NOT_FOUND']);
+    assert.deepEqual(Array.from(data.images, image => image.source.url), [2,1,3].map(url));
+  } finally { f.close(); }
+});
+
+test('repair individual gallery slots from explicit results, paired queries and other valid compiled groups', () => {
+  const f = fixture();
+  try {
+    const url = i => 'https://images.example.org/' + i + '.png';
+    const bundle = {
+      code: '__dil.jsx(AsyncImageGroup,{refs:load(),__resolutionId:privateId});' +
+        '__dil.jsx(AsyncImageGroup,{refs:["C","D"],resolutionId:"ready"})',
+      appData: { opGenui: { componentResults: {
+        ready: { componentName: 'AsyncImageGroup', state: { images: [3,4].map(i => ({ content_url: url(i) })) } },
+        broken: { componentName: 'AsyncImageGroup', state: { images: [{ content_url: url(5) }, null, { content_url: url(6) }] } }
+      } } }
+    };
+    const references = [{ type: 'image_group', image_results: [
+      { ref_id: 'A', image: { content_url: url(1), query: 'first' } },
+      { ref_id: 'A', image: { content_url: url(7), query: 'wrong' } },
+      { search_query: 'second', image_result: { content_url: url(2) } },
+      { ref_id: 'page', url: 'https://example.org/private' }
+    ] }];
+    const source = '<AsyncImageGroup refs={["A","B"]} queries={["first","second"]}/>' +
+      '<AsyncImageGroup refs={["C","D"]}/><AsyncImageGroup __resolutionId="broken"/>' +
+      '<AsyncImageGroup refs={["page","A"]} queries={["none","second"]}/>';
+    const warnings = [];
+    const data = f.w.ChatArchiveMarkdown.render(source, { allowComponents: true, references,
+      metadata: { model_dil_v2: bundle }, warn: code => warnings.push(code) });
+    assert.deepEqual(Array.from(data.images, image => image.source.url), [1,2,3,4,5,6].map(url));
+    assert.deepEqual(warnings, ['IMAGE_REFERENCE_NOT_FOUND','IMAGE_REFERENCE_NOT_FOUND','IMAGE_REFERENCE_AMBIGUOUS']);
+    assert.match(data.html, /data-export-image="4".*Image unavailable.*data-export-image="5"/s);
+    assert.doesNotMatch(data.html, /wrong|private|second/);
+  } finally { f.close(); }
+});
+
+test('saved gallery refs resolve in source order from exact image records, including per-image search queries', () => {
+  const f = fixture();
+  try {
+    const warnings = [], url = n => 'https://images.example.org/' + n + '.png';
+    const references = [{ type: 'image_group', images: [
+      { image_result: { ref_id: 'turn2image7', content_url: url(7) } },
+      { refs: ['turn2image1'], image_result: { thumbnail_url: url(1) } },
+      { ref_id: { turn_index: 2, ref_type: 'image', ref_index: 3 }, image_result: { content_url: url(3) } }
+    ] }];
+    const results = {
+      'turn2image9': { componentName: 'AsyncImage', state: { is_loading: false, images: [{ content_url: url(9) }] } },
+      unrelated: { componentName: 'AsyncImage', state: { images: [{ image_search_query: 'Query A', thumbnail_url: url(5) }] } },
+      group: { componentName: 'AsyncImageGroup', state: { is_loading: false, images: [
+        { image_search_query: 'Query B', content_url: url(4) }, { ref_id: 'turn2image6', content_url: url(6) } ] } }
+    };
+    const metadata = { model_dil_v2: { code: 'unsupported / program', appData: { opGenui: { componentResults: results } } } };
+    const source = '<AsyncImageGroup refs={["turn2image7","turn2image1","turn2image6","turn2image3","turn2image9"]} aspectRatio="5:4"/>' +
+      '<AsyncImage query="Query A" aspectRatio="2:3"/><AsyncImage query="Query B" aspectRatio="1:1"/>';
+    const { images } = f.w.ChatArchiveMarkdown.render(source, { allowComponents: true, metadata, references, warn: code => warnings.push(code) });
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(Array.from(images, i => i.source.url), [7, 1, 6, 3, 9, 5, 4].map(url));
+  } finally { f.close(); }
+});
+
+test('saved gallery refs bind exact compiled groups and keep good siblings without guessing from result order', () => {
+  const f = fixture();
+  try {
+    const warnings = [], url = n => 'https://images.example.org/' + n + '.png';
+    const bundle = {
+      code: '__dil.jsx(AsyncImageGroup,{"__resolutionId":"group","refs":[__dilConstants["0"],"turn4image2"]})',
+      constants: { 0: 'turn4image1' },
+      appData: { opGenui: { componentResults: {
+        ignored: { componentName: 'AsyncImageGroup', state: { images: [{ content_url: url(5) }] } },
+        group: { componentName: 'AsyncImageGroup', state: { is_loading: false, images: [{ content_url: url(1) }, { content_url: url(2) }] } }
+      } } }
+    };
+    const references = [{ type: 'dil', model_dil_v2: bundle, safe_urls: [url(6)] },
+      { type: 'image_group', refs: ['turn7image1'], images: [{ image_result: { content_url: url(3) } }] },
+      { type: 'image_group', images: [4, 5].map(i => ({ ref_id: 'turn7image3', image_result: { content_url: url(i) } })) }];
+    const source = '<AsyncImageGroup refs={["turn4image1","turn4image2"]}/><AsyncImageGroup refs={["turn7image1","turn7image2","turn7image3"]}/>';
+    const { images, html } = f.w.ChatArchiveMarkdown.render(source, { allowComponents: true, references, warn: code => warnings.push(code) });
+    assert.deepEqual(warnings, ['IMAGE_REFERENCE_NOT_FOUND', 'IMAGE_REFERENCE_AMBIGUOUS']);
+    assert.deepEqual(Array.from(images, i => i.source.url), [1, 2, 3].map(url));
+    assert.equal((html.match(/Image unavailable/g) || []).length, 2);
+    assert.doesNotMatch(html, /turn\d|ignored|__dil/);
+    const group = { type: 'image_group', refs: ['turn5image9', 'turn5image7'],
+      images: [9, 7].map(i => ({ image_result: { content_url: url(i) } })) };
+    const gallery = f.w.ChatArchiveMarkdown.render('<AsyncImageGroup refs="turn5image9, turn5image7"/>', {
+      allowComponents: true, references: [group], warn: assert.fail });
+    assert.deepEqual(Array.from(gallery.images, entry => entry.source.url), [9, 7].map(url));
+    const reversed = f.w.ChatArchiveMarkdown.render('<AsyncImageGroup refs="turn5image7 turn5image9"/>', {
+      allowComponents: true, references: [group], warn: () => {} });
+    assert.equal(reversed.images.length, 0);
+  } finally { f.close(); }
+});
+
+test('new wrapper names, spreads and decorative directives leave the visible card body intact', () => {
+  const f = fixture();
+  try {
+    const markup = '<box><Future.Section {...PRIVATE} bind:state={window.run()} x:style=var(--PRIVATE)>' +
+      '<new:heading title={missing.label}>Keep this</new:heading><a href="https://example.org/">Source</a>' +
+      '<Another.Widget heading="Visible" onClick={run()}/></Future.Section></box>';
+    const { html } = f.w.ChatArchiveMarkdown.render(markup, { allowComponents: true, warn: assert.fail });
+    assert.match(html, /Keep this.*href="https:\/\/example.org\/".*Source.*Visible/s);
+    assert.doesNotMatch(html, /PRIVATE|future|new:|onClick|window|run\(/i);
+  } finally { f.close(); }
+});
+
+test('unrecognized card containers keep visible descendants, breaks and conditional branches', () => {
+  const f = fixture();
+  try {
+    const warnings = [];
+    const source = '<card><FutureLayout variant="PRIVATE" onClick={run()}><text>Before</text><br/>' +
+      '<NewLabel label="Approved"/><strong>Keep this</strong><br>After</FutureLayout>' +
+      '<box>{#if false}Discard{:else}Choose this{/if}</box><box>Left {window.alert("PRIVATE")} right</box>' +
+      '<FutureWidget secret="PRIVATE"/><script>PRIVATE</script></card>';
+    const { html } = f.w.ChatArchiveMarkdown.render(source, { allowComponents: true, warn: c => warnings.push(c) });
+    assert.match(html, /Before.*<br.*Approved.*Keep this.*<br.*After.*Choose this.*Left.*right/s);
+    assert.doesNotMatch(html, /PRIVATE|Discard|window\.alert|FutureWidget|FutureLayout|run\(\)|<script/);
+    assert.deepEqual(warnings, Array(3).fill('UNSUPPORTED_COMPONENT'));
+  } finally { f.close(); }
+});
+
+test('HTML resolves saved image keys within one message and rejects missing or conflicting bindings', () => {
+  const f = fixture();
+  try {
+    const render = (source, metadata) => {
+      const warnings = [];
+      const { html, images } = f.w.ChatArchiveMarkdown.render(source, { allowComponents: true, metadata,
+        references: metadata.content_references || [], warn: code => warnings.push(code) });
+      return { html, sources: Array.from(images, image => ({ ...image.source })), warnings };
+    };
+    const { bundle, urls } = dilImages();
+    const group = bundle.appData.opGenui.componentResults.group = { componentName: 'AsyncImageGroup', status: 'resolved',
+      state: { is_loading: false, images: [{ content_url: urls[2] }, { content_url: urls[0] }] } };
+    const metadata = { model_dil_v2: bundle, safe_urls: ['https://example.com/PRIVATE'] };
+    const result = render('<AsyncImageGroup __resolutionId="group"/><AsyncImage resolutionId="image-3"/>' +
+      '<AsyncImage src="sediment://abc"/><AsyncImage src="file-service://def"/>', metadata);
+    assert.deepEqual(result.sources, [{ url: urls[2] }, { url: urls[0] }, { url: urls[3] }, { pointer: 'sediment://abc' }, { pointer: 'file-service://def' }]);
+    assert.deepEqual(result.warnings, []);
+    const mixed = render('<AsyncImageGroup query={["Doomer drawing","PRIVATE","Animated character"]} layout=carousel/>', metadata);
+    assert.deepEqual(mixed.sources, [{ url: urls[1] }, { url: urls[2] }]);
+    assert.deepEqual(mixed.warnings, ['IMAGE_REFERENCE_NOT_FOUND']);
+    assert.match(mixed.html, /data-export-image="0".*Image unavailable.*data-export-image="1"/s);
+
+    group.state.is_loading = true;
+    const unavailable = render('<AsyncImageGroup __resolutionId="group"/><AsyncImage __resolutionId="missing"/>' +
+      '<AsyncImage ref="turn0image0"/><AsyncImage __resolutionId="__proto__"/>', metadata);
+    assert.equal(unavailable.sources.length, 0);
+    assert.deepEqual(unavailable.warnings, Array(4).fill('IMAGE_REFERENCE_NOT_FOUND'));
+    assert.doesNotMatch(unavailable.html, /PRIVATE|turn0image0|__proto__|https:/);
+    const other = structuredClone(bundle);
+    other.appData.opGenui.componentResults['image-3'].state.images[0].content_url = urls[0];
+    metadata.content_references = [{ type: 'dil', model_dil_v2: other }];
+    const conflict = render('<AsyncImage __resolutionId="image-3"/>', metadata);
+    assert.deepEqual(conflict.warnings, ['IMAGE_REFERENCE_AMBIGUOUS']);
+    assert.deepEqual(conflict.sources, []);
+  } finally { f.close(); }
+});
+
+test('HTML presentation recovery never applies raw CSS, active markup or code in icon and link attributes', () => {
+  const f = fixture();
+  try {
+    const warnings = [];
+    const { html, images } = f.w.ChatArchiveMarkdown.render('<card><row align="future" gap="4">' +
+      '<icon name="novel-icon" title="&lt;literal&gt;" size="url(PRIVATE)"/>' +
+      '<Link url="javascript:PRIVATE">Visible</Link><box background="red;display:none" width="url(PRIVATE)">Body</box>' +
+      '<text color={bad()} size={24}>Label</text><script>PRIVATE</script></row></card>',
+      { allowComponents: true, warn: code => warnings.push(code) });
+    assert.deepEqual(warnings, ['UNSUPPORTED_COMPONENT']);
+    assert.equal(images.length, 0);
+    assert.doesNotMatch(html, /<a |<script|javascript:|display:none|PRIVATE|bad\(\)/);
+    assert.match(html, /gap:16px.*Visible.*Body.*font-size:24px.*Label/s);
+    const literal = f.w.ChatArchiveMarkdown.render('\x60<icon name="watch"/>\x60', { allowComponents: true, warn: assert.fail });
+    assert.doesNotMatch(literal.html, /data-export-icon/);
+    assert.throws(() => f.normalize('<text size=lg>Strict</text>'), /unsupported/);
+  } finally { f.close(); }
+});
+
 test('AsyncImage accepts an exact saved image reference, never a guessed similar query', () => {
   const f = fixture(); try {
     const metadata = { content_references: [{ type: 'image_v2', query: 'Example screenshot', images: [{ content_url: 'https://images.example.com/exact.png' }] }] };

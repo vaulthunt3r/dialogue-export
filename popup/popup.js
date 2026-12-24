@@ -79,13 +79,24 @@ function safeName(value) {
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name = `conversation-${name}`;
   return name;
 }
+// Resolve the destination once on submit. Multipart and partial names are
+// derived from that same relative path, even if another tab changes settings.
+function folder() {
+  const path = $('subfolder').value.trim().normalize('NFC').replaceAll('\\', '/');
+  if (!path) return '';
+  if (path.length > 100 || path.split('/').some(part => !part || /^[.\s]|[.\s]$|[\u0000-\u001f\u007f<>:"|?*]/.test(part) ||
+      /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) return null;
+  return path;
+}
 function filename() {
   const now = new Date();
   const date = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0')].join('-');
-  return `${safeName($('filename').value)}${$('appendDate').checked ? `-${date}` : ''}.${format}`;
+  const dir = format !== 'pdf' && folder();
+  return `${dir ? dir + '/' : ''}${safeName($('filename').value)}${$('appendDate').checked ? `-${date}` : ''}.${format}`;
 }
 function preferences() {
-  return { scope, format, includeTitle: $('includeTitle').checked, includeLinks: $('includeLinks').checked, includeActivity: $('includeActivity').checked, includeTimestamps: $('includeTimestamps').checked, appendDate: $('appendDate').checked, compactPagination: $('compactPagination').checked,
+  const subfolder = folder();
+  return { scope, format, ...(subfolder !== null && { subfolder }), includeTitle: $('includeTitle').checked, includeLinks: $('includeLinks').checked, includeActivity: $('includeActivity').checked, includeTimestamps: $('includeTimestamps').checked, appendDate: $('appendDate').checked, compactPagination: $('compactPagination').checked,
     includeUserImages: $('includeUserImages').checked, includeAssistantImages: $('includeAssistantImages').checked,
     notifyOnCompletion: $('notifyOnCompletion').checked };
 }
@@ -98,6 +109,10 @@ function elapsed(job) {
   const seconds = Math.max(0, Math.floor(((job.finishedAt ?? Date.now()) - job.startedAt) / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
+// A saved conversation can be read even before ChatGPT mounts its bubbles.
+function canExport() {
+  return state === 'ready' || (state === 'waiting' && info?.savedChat && format === 'html' && scope === 'all');
+}
 function render() {
   $('archiveChats').hidden = info?.provider !== 'ChatGPT';
   $('archiveChats').disabled = state === 'connecting' || busy || info?.activeExport;
@@ -108,7 +123,7 @@ function render() {
   $('stopChoices').hidden = !deciding;
   $('saveCollected').disabled = !info?.exportStatus?.canSaveCollected;
   text('saveCollected', info?.exportStatus?.phase === 'saving' ? '[ Save remaining ]' : '[ Save collected ]');
-  const ready = state === 'ready';
+  const ready = canExport();
   const selected = scope === 'selected';
   $('compactPaginationOption').hidden = !['html', 'pdf'].includes(format);
   $('imageOptions').hidden = !['html', 'pdf'].includes(format);
@@ -128,16 +143,26 @@ function render() {
   text('scopeHint', selected ? info?.selected ? `${info.selected} selected · only these messages will be exported.` : 'Choose at least one message on the page.' : 'Earlier messages are loaded automatically.');
   text('formatHint', formats[format]);
   text('extension', `.${format}`);
+  $('destination').hidden = format === 'pdf';
+  const invalidFolder = format !== 'pdf' && folder() === null;
+  $('folderHint').hidden = !invalidFolder;
+  $('subfolder').setAttribute('aria-invalid', String(invalidFolder));
   const name = filename();
   text('filenamePreview', `${format === 'pdf' ? 'Suggested name' : 'Save as'}: ${name}`);
   $('filenamePreview').title = name;
-  $('exportButton').disabled = !ready || busy || running || (selected && !info?.selected);
+  $('exportButton').disabled = invalidFolder || !ready || busy || running || (selected && !info?.selected);
   text('exportLabel', state === 'connecting' ? 'Connecting…' : !ready ? 'Conversation unavailable' : busy ? 'Starting export…' : running ? 'Export in progress…' : format === 'pdf' ? 'Prepare PDF' : `Export ${format.toUpperCase()}`);
-  text('actionHint', running ? 'You can close this popup. Keep the conversation tab open.' : selected && !info?.selected ? 'Use “Choose messages” to select messages on the page.' : format === 'pdf' ? 'Save the PDF from Firefox’s print dialog.' : 'Firefox will ask where to save your file.');
+  text('actionHint', running ? 'You can close this popup. Keep the conversation tab open.' : selected && !info?.selected ? 'Use “Choose messages” to select messages on the page.' : format === 'pdf' ? 'Save the PDF from Firefox’s print dialog.' : 'Files go directly to Firefox downloads or the subfolder above.');
   if (ready) text('status', `${info.provider || 'Conversation'} / ${running ? 'exporting' : 'ready'}`);
+  else if (state === 'waiting') text('status', 'Waiting for conversation messages…');
   const job = info?.exportStatus;
-  $('allowImageAccess').hidden = !(['error', 'decision'].includes(job?.state) || job?.partial) || job?.mediaDiagnostic?.download?.code !== 'IMAGE_PERMISSION_REQUIRED';
-  const diagnostic = ['error', 'decision'].includes(job?.state) || job?.partial ? job.sourceDiagnostic || job.mediaDiagnostic : null;
+  if (inPanel && job?.state === 'done' && !running) text('status', '✓ ' + job.label);
+  $('showExport').hidden = !['done', 'error'].includes(job?.state) || !Number.isSafeInteger(job.downloadId) ||
+    job.downloadId < 0 || (!inPanel && typeof browser.downloads?.show !== 'function');
+  const showDetails = ['error', 'decision'].includes(job?.state) || job?.partial || job?.warnings;
+  $('allowImageAccess').hidden = !showDetails || job?.mediaDiagnostic?.download?.code !== 'IMAGE_PERMISSION_REQUIRED';
+  const diagnostic = showDetails ? job.sourceDiagnostic && job.mediaDiagnostic
+    ? { source: job.sourceDiagnostic, image: job.mediaDiagnostic } : job.sourceDiagnostic || job.mediaDiagnostic : null;
   const diagnosticText = diagnostic ? JSON.stringify(diagnostic, null, 2) : '';
   $('exportDiagnostic').hidden = !diagnostic;
   if ($('diagnosticText').textContent !== diagnosticText) {
@@ -149,7 +174,7 @@ function render() {
     $('activity').dataset.state = job.state;
     text('activityTitle', job.state === 'error' ? 'Export stopped' : job.label);
     text('elapsed', elapsed(job));
-    text('activityDetail', job.state === 'decision' ? job.stopDetail : job.state === 'error' ? job.label : `${job.processed || 0} messages collected${job.state === 'running' ? ' · working in the conversation tab' : job.format === 'pdf' ? ' · save from the print page' : ' · check Firefox’s save dialog or Downloads'}${job.state === 'done' && job.timestampNotice ? ` · ${job.timestampNotice}` : ''}`);
+    text('activityDetail', job.state === 'decision' ? job.stopDetail : job.state === 'error' ? job.label : `${job.processed || 0} messages collected${job.state === 'running' ? ' · working in the conversation tab' : job.format === 'pdf' ? ' · save from the print page' : ' · see the Firefox downloads list'}${job.state === 'done' && job.timestampNotice ? ` · ${job.timestampNotice}` : ''}`);
   }
 }
 $('allowImageAccess').addEventListener('click', async () => {
@@ -157,6 +182,17 @@ $('allowImageAccess').addEventListener('click', async () => {
   try { await browser.tabs.create({ url: browser.runtime.getURL('popup/image-access.html') }); }
   catch (_) { error('Could not open image settings. Check Dialogue Export permissions in Firefox.'); }
   finally { $('allowImageAccess').disabled = false; }
+});
+$('showExport').addEventListener('click', async () => {
+  const job = info?.exportStatus;
+  if ($('showExport').hidden || !Number.isSafeInteger(job?.downloadId)) return;
+  try {
+    // Ask Firefox to reveal just this export. The page never receives a path.
+    if (inPanel) {
+      if ((await browser.runtime.sendMessage({ type: 'PANEL_SHOW_EXPORT' }))?.ok) return;
+    } else if (await browser.downloads.show(job.downloadId)) return;
+  } catch (_) { /* The file or its download record may have been removed. */ }
+  error('Could not show the file. Check the Firefox downloads list.');
 });
 $('copyDiagnostic').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText($('diagnosticText').textContent); text('copyDiagnostic', '[ Copied ]'); }
@@ -185,12 +221,13 @@ async function connect() {
         notificationPermission = result.notifications === true;
         return [{ id: result.tabId }];
       }) : browser.tabs.query({ active: true, currentWindow: true }), 3000, 'Firefox did not return the active tab.'),
-      initialized ? Promise.resolve(null) : withTimeout(browser.storage.local.get(['scope', 'format', 'includeTitle', 'includeLinks', 'includeTimestamps', 'includeActivity', 'appendDate', 'compactPagination', 'includeUserImages', 'includeAssistantImages', 'notifyOnCompletion']), 2500, 'Preferences unavailable').catch(() => ({}))
+      initialized ? Promise.resolve(null) : withTimeout(browser.storage.local.get(['scope', 'format', 'subfolder', 'includeTitle', 'includeLinks', 'includeTimestamps', 'includeActivity', 'appendDate', 'compactPagination', 'includeUserImages', 'includeAssistantImages', 'notifyOnCompletion']), 2500, 'Preferences unavailable').catch(() => ({}))
     ]);
     if (attempt !== sequence) return;
     const tab = tabs[0];
     tabId = tab?.id;
     if (saved) {
+      $('subfolder').value = typeof saved.subfolder === 'string' ? saved.subfolder : '';
       scope = saved.scope === 'selected' ? 'selected' : 'all';
       format = Object.hasOwn(formats, saved.format) ? saved.format : 'md';
       $('includeTitle').checked = saved.includeTitle !== false;
@@ -264,7 +301,7 @@ async function refresh() {
   }
 }
 async function chooseScope(next) {
-  if (busy || state !== 'ready' || info?.activeExport) return;
+  if (busy || (state !== 'ready' && !(state === 'waiting' && info?.savedChat)) || info?.activeExport) return;
   busy = true; error(); render();
   try {
     // Complete the page action before changing the visible scope.
@@ -304,6 +341,8 @@ $('notifyOnCompletion').addEventListener('change', async () => {
   savePreferences(); render();
 });
 $('filename').addEventListener('input', render);
+$('subfolder').addEventListener('input', render);
+$('subfolder').addEventListener('change', () => { if (folder() !== null) savePreferences(); });
 $('stopExport').addEventListener('click', async () => {
   $('stopExport').disabled = true;
   try { await send({ type: 'STOP_EXPORT' }); }
@@ -337,7 +376,7 @@ $('clearSelection').addEventListener('click', async () => {
 });
 $('exportForm').addEventListener('submit', async event => {
   event.preventDefault();
-  if (busy || state !== 'ready' || info?.activeExport || (scope === 'selected' && !info?.selected)) return;
+  if ((format !== 'pdf' && folder() === null) || busy || !canExport() || info?.activeExport || (scope === 'selected' && !info?.selected)) return;
   busy = true; error(); render();
   savePreferences();
   const previousJob = info?.exportStatus?.startedAt;
@@ -348,7 +387,7 @@ $('exportForm').addEventListener('submit', async event => {
     if (!result?.ok) throw new Error(result?.error || 'The export could not start.');
     info.activeExport = true;
     info.exportStatus = result.exportStatus || { state: 'running', label: 'Preparing export', startedAt: Date.now(), processed: 0, format };
-    if (inPanel) closeMenu();
+    // The dock temporarily hides this menu while showing progress.
   } catch (e) {
     // A delayed acknowledgement must not cause a second export.
     try {
@@ -358,7 +397,7 @@ $('exportForm').addEventListener('submit', async event => {
       if (!next.activeExport && (!next.exportStatus || next.exportStatus.startedAt === previousJob)) error(e.message);
     }
     catch { state = 'disconnected'; text('status', 'Export status unavailable'); error('Could not confirm the export status. Check the conversation tab before trying again.', true); }
-  } finally { busy = false; render(); if (state === 'ready') schedulePoll(); }
+  } finally { busy = false; render(); if (state === 'ready' || state === 'waiting') schedulePoll(inPanel ? 0 : 1000); }
 });
 text('version', `v${browser.runtime.getManifest().version}`);
 $('archiveChats').addEventListener('click', async () => {

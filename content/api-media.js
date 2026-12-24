@@ -1,5 +1,6 @@
 (function () {
   if (globalThis.ChatArchiveApiMedia) return;
+  const htmlImageWindow = 4;
   const maxImageBytes = 8 * 1024 * 1024;
   const maxOutputCharacters = 16 * 1024 * 1024;
   const maxImagePixels = 16 * 1024 * 1024;
@@ -143,6 +144,7 @@
   }
 
   function dataUrl(image) {
+    if (typeof image.bytes.toBase64 === 'function') return `data:${image.type};base64,${image.bytes.toBase64()}`;
     const pieces = [];
     for (let i = 0; i < image.bytes.length; i += 32768) pieces.push(String.fromCharCode(...image.bytes.subarray(i, i + 32768)));
     return `data:${image.type};base64,${btoa(pieces.join(''))}`;
@@ -296,16 +298,99 @@
 
   function retryable(error, phase, refreshable) {
     const code = error.imageDiagnostic?.code, status = error.imageDiagnostic?.httpStatus;
-    if (['IMAGE_NETWORK_ERROR', 'IMAGE_TIMEOUT'].includes(code)) return true;
+    if (['IMAGE_NETWORK_ERROR', 'IMAGE_TIMEOUT', 'IMAGE_FETCH_BUSY'].includes(code)) return true;
     if (!['IMAGE_HTTP_ERROR', 'IMAGE_REFERENCE_UNAVAILABLE'].includes(code)) return false;
     return [408, 429, 500, 502, 503, 504].includes(status) || phase === 'download' && refreshable && [401, 403].includes(status);
   }
 
-  async function embed(data, { resolvePointer, signal, token, check, onProgress, onPart }) {
-    await checkPreviewAccess(data, { signal, check, onProgress });
+  function imageKey(reference, messageId) {
+    // Sandbox paths can identify different files in different messages.
+    return reference.startsWith('sandbox:') ? `${messageId}:${reference}` : reference;
+  }
+
+  async function fetchImage(source, messageId, messagePosition, position, total, { signal, token, check, resolvePointer, onRetry }) {
+    const reference = source.pointer || source.url;
+    const refreshable = !!source.pointer || reference.startsWith('sandbox:');
+    const referenceKind = ['sediment', 'file-service', 'sandbox'].find(kind => reference.startsWith(`${kind}:`)) || (reference.startsWith('data:') ? 'embedded' : 'url');
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      let phase = refreshable ? 'reference' : 'download';
+      try {
+        // Resolve again on every attempt: a signed download URL may
+        // have expired. Completed images and staged parts stay intact.
+        const url = refreshable ? await resolvePointer(reference, messageId) : reference;
+        if (signal.aborted) throw imageFailure('IMAGE_ABORTED', 'Image preparation interrupted.');
+        phase = 'download';
+        return await loadImage(url, { signal, token, check });
+      } catch (error) {
+        check();
+        if (error.exportStopped || signal.aborted) throw error;
+        if (attempt < 3 && retryable(error, phase, refreshable)) {
+          onRetry(attempt + 1);
+          await waitRetry(attempt === 1 ? 500 : 1500, signal, check);
+          continue;
+        }
+        const known = ['IMAGE_HTTP_ERROR', 'IMAGE_NETWORK_ERROR', 'IMAGE_TIMEOUT', 'IMAGE_BODY_UNAVAILABLE', 'IMAGE_SIZE_LIMIT', 'IMAGE_FORMAT_UNSUPPORTED', 'IMAGE_DECODE_FAILED', 'IMAGE_ABORTED', 'IMAGE_REFERENCE_UNAVAILABLE', 'IMAGE_REFERENCE_UNSUPPORTED', 'IMAGE_URL_UNSUPPORTED', 'IMAGE_DATA_INVALID', ...bridgeFailureCodes, 'IMAGE_RESPONSE_INVALID'];
+        const code = known.includes(error.imageDiagnostic?.code) ? error.imageDiagnostic.code : phase === 'reference' ? 'IMAGE_REFERENCE_UNAVAILABLE' : 'IMAGE_FETCH_FAILED';
+        const status = error.imageDiagnostic?.httpStatus;
+        const diagnostic = { code, ...(Number.isInteger(status) && status >= 100 && status <= 599 ? { httpStatus: status } : {}) };
+        const stage = error.imageDiagnostic?.requestStage, bytes = error.imageDiagnostic?.receivedBytes;
+        if (['request', 'headers', 'body', 'metadata'].includes(stage)) diagnostic.requestStage = stage;
+        if (Number.isInteger(bytes) && bytes >= 0 && bytes <= maxImageBytes + 1) diagnostic.receivedBytes = bytes;
+        if (error.imageDiagnostic?.transport === 'extension') diagnostic.transport = 'extension';
+        const detail = { version: 4, phase, image: position, total, messagePosition, referenceKind, attempts: attempt, download: diagnostic };
+        const failure = new Error(`Image ${position} of ${total} could not be embedded (${code}${diagnostic.httpStatus ? `, HTTP ${diagnostic.httpStatus}` : ''}; ${attempt} attempt${attempt > 1 ? 's' : ''}). No file was saved yet.`);
+        failure.imageEmbedFailed = true;
+        failure.mediaDiagnostic = detail;
+        throw failure;
+      }
+    }
+  }
+
+  function recordWarnings(data, message, index) {
+    if (message.responseNote) data.responseNotes = (data.responseNotes || 0) + 1;
+    const references = message.referenceIssues || [], components = message.componentIssues || [];
+    delete message.referenceIssues;
+    delete message.componentIssues;
+    for (const activity of message.activities || []) {
+      if (activity.referenceIssues) {
+        if (references.length < 2) references.push(...activity.referenceIssues.slice(0, 2 - references.length));
+        delete activity.referenceIssues;
+      }
+      if (activity.componentIssues) {
+        if (components.length < 2) components.push(...activity.componentIssues.slice(0, 2 - components.length));
+        delete activity.componentIssues;
+      }
+      if (!activity.htmlWarnings) continue;
+      const counts = message.htmlWarnings ||= {};
+      for (const [code, n] of Object.entries(activity.htmlWarnings)) counts[code] = (counts[code] || 0) + n;
+    }
+    if (!message.htmlWarnings) return;
+    const report = data.htmlWarnings ||= { version: 1, reason: 'html-export-warnings', total: 0, messages: 0, examples: [] };
+    report.total += Object.values(message.htmlWarnings).reduce((a, b) => a + b, 0);
+    report.messages++;
+    if (report.examples.length < 12) {
+      const example = { messagePosition: index + 1, codes: message.htmlWarnings };
+      if (message.responseStatus) example.response = message.responseStatus;
+      if (references.length) example.references = references;
+      if (components.length) example.components = components;
+      report.examples.push(example);
+    }
+  }
+
+  async function embed(data, { resolvePointer, signal, token, check, onProgress, onPart, warn = null }) {
+    let blockedPreview;
+    try { await checkPreviewAccess(data, { signal, check, onProgress }); }
+    catch (error) {
+      check();
+      if (!warn || signal.aborted || error.mediaDiagnostic?.phase !== 'permission') throw error;
+      // Never request a preview after a failed permission check. Unrelated
+      // attachments and the rest of the conversation are still exportable.
+      blockedPreview = error.mediaDiagnostic;
+    }
     const cache = new Map();
     // Leave room for document wrappers and message labels below the background
-    // 16 Mi-character ceiling. At most one part plus one message is prepared.
+    // 16 Mi-character ceiling. Keep one part, the current message and a
+    // bounded window of individual image results, never the full set of images.
     const partLimit = onPart ? 12 * 1024 * 1024 : maxOutputCharacters;
     const messageLimit = onPart ? 15 * 1024 * 1024 : maxOutputCharacters;
     const source = data.messages, messageCount = source.length;
@@ -315,6 +400,48 @@
     if (!onPart && total > 128) throw new Error('This export has too many images for a single file. No partial file was saved.');
     if (total) data.imageExport = { originalVerified: false, rasterReencoded: false };
     const metadata = { ...data }; delete metadata.messages;
+    const failedImages = new Map();
+    // Only HTML can keep going after an image fails. Fetch a small window
+    // ahead, but apply results, warnings and part boundaries in source order.
+    const pending = new Map();
+    const reportImages = () => {
+      const jobs = [...pending.values()];
+      const retry = jobs.find(job => job.attempt > 1 && !job.done);
+      const ready = processed + jobs.filter(job => job.done).length;
+      const label = retry ? `Retrying image ${retry.position}/${total} · attempt ${retry.attempt}/3 · ${ready} processed`
+        : `Embedding images: ${ready}/${total}${parts ? ` · preparing part ${parts + 1}` : ''}`;
+      onProgress(75 + Math.round(ready / total * 20), label, messageCount);
+    };
+    const startImages = (index, offset, prepared) => {
+      const end = processed + (warn ? htmlImageWindow : 1);
+      let position = processed;
+      for (let i = index; i < messageCount && position < end; i++) {
+        const { id } = source[i], media = source[i].media || [];
+        for (let j = i === index ? offset : 0; j < media.length && position < end; j++) {
+          position++;
+          const { source: asset } = media[j], reference = asset.pointer || asset.url;
+          if (typeof reference !== 'string' || !reference || (blockedPreview && !asset.pointer && previewBridgeUrl(reference))) continue;
+          // Later slots past the per-message limit are needed only if some
+          // earlier image is omitted. Wait until we know that before fetching.
+          if (j >= 128 && position !== processed + 1) return;
+          const key = imageKey(reference, id);
+          if (pending.has(key) || prepared.has(key) || cache.has(key) || failedImages.has(key)) continue;
+          check();
+          const job = { position, attempt: 1, done: false };
+          pending.set(key, job);
+          // A later request can fail before the exporter reaches that image.
+          // Always observe its rejection immediately, including on Stop.
+          job.result = fetchImage(asset, id, i + 1, position, total, {
+            signal, token, check, resolvePointer,
+            onRetry(attempt) { job.attempt = attempt; reportImages(); }
+          }).then(image => {
+            job.done = true;
+            if (job.position > processed + 1 && pending.has(key) && !signal.aborted) reportImages();
+            return { image };
+          }).catch(error => ({ error }));
+        }
+      }
+    };
     data.messages = [];
     const flush = async (stopped = false) => {
       if (!partMessages.length) return;
@@ -323,71 +450,72 @@
       await onPart({ ...metadata, messages: partMessages }, { stopped });
       // Commit the acknowledged part before the next cancellation check, so
       // stopping during a disk write cannot stage the same messages twice.
-      parts++; partMessages = []; characters = 0; pixels = 0; occurrences = 0; cache.clear();
+      parts++; partMessages = []; characters = 0; pixels = 0; occurrences = 0; cache.clear(); failedImages.clear();
       // The next message may already be fully embedded when it triggers this
       // flush. Let the caller commit it before the next cancellation check.
     };
     try {
       for (let index = 0; index < source.length; index++) {
         const message = source[index];
-        source[index] = null; // Staged messages must not remain reachable here.
         const prepared = new Map();
         let messageCharacters = (message.html?.length || 0) + (message.id?.length || 0) + 256 +
           (message.activities || []).reduce((sum, activity) => sum + ['title', 'text', 'markdown', 'html'].reduce((n, key) => n + (activity[key]?.length || 0), 0), 0);
-        const messageOccurrences = message.media?.length || 0;
-        if (messageOccurrences > 128) throw new Error('One message contains too many images for a part. No file was saved.');
-        for (const entry of message.media || []) {
+        let messageOccurrences = 0, messagePixels = 0;
+        if (!warn && message.media?.length > 128) throw new Error('One message contains too many images for a part. No file was saved.');
+        const omit = (entry, code, diagnostic) => {
+          warn(message, code);
+          if (diagnostic && (!data.mediaDiagnostic || code === 'IMAGE_PERMISSION_REQUIRED')) data.mediaDiagnostic = diagnostic;
+          const notice = '<span class="export-unavailable">[Image unavailable]</span>';
+          message.html = message.html.replace(entry.placeholder, notice);
+          messageCharacters += notice.length - entry.placeholder.length;
+          processed++;
+        };
+        for (const [offset, entry] of (message.media || []).entries()) {
           check();
-          onProgress(75 + Math.round(processed / Math.max(1, total) * 20), `Embedding images: ${processed}/${total}${parts ? ` · preparing part ${parts + 1}` : ''}`, messageCount);
+          reportImages();
+          if (warn && messageOccurrences >= 128) { omit(entry, 'IMAGE_COUNT_LIMIT'); continue; }
+          if (blockedPreview && !entry.source.pointer && previewBridgeUrl(entry.source.url)) {
+            omit(entry, blockedPreview.download.code, blockedPreview); continue;
+          }
           const reference = entry.source.pointer || entry.source.url;
-          // Sandbox paths can be reused by different messages for different files.
-          const key = reference?.startsWith('sandbox:') ? `${message.id}:${reference}` : reference;
-          if (typeof key !== 'string' || !key) throw new Error('An image has no downloadable reference. No file was saved.');
+          if (typeof reference !== 'string' || !reference) {
+            if (warn) { omit(entry, 'IMAGE_REFERENCE_NOT_FOUND'); continue; }
+            throw new Error('An image has no downloadable reference. No file was saved.');
+          }
+          const key = imageKey(reference, message.id);
+          if (failedImages.has(key)) { omit(entry, failedImages.get(key)); continue; }
           let image = prepared.get(key) || cache.get(key);
           if (!image) {
-            const refreshable = !!entry.source.pointer || reference.startsWith('sandbox:');
-            const referenceKind = ['sediment', 'file-service', 'sandbox'].find(kind => reference.startsWith(`${kind}:`)) || (reference.startsWith('data:') ? 'embedded' : 'url');
-            for (let attempt = 1; attempt <= 3; attempt++) {
-              let phase = refreshable ? 'reference' : 'download';
-              try {
-                // Resolve again on every attempt: a signed download URL may
-                // have expired. Completed images and staged parts stay intact.
-                const url = refreshable ? await resolvePointer(reference, message.id) : reference;
-                phase = 'download';
-                image = await loadImage(url, { signal, token, check });
-                break;
-              } catch (error) {
-                check();
-                if (attempt < 3 && retryable(error, phase, refreshable)) {
-                  onProgress(75 + Math.round(processed / Math.max(1, total) * 20), `Retrying image ${processed + 1}/${total} · attempt ${attempt + 1}/3`, messageCount);
-                  await waitRetry(attempt === 1 ? 500 : 1500, signal, check);
-                  continue;
-                }
-                const known = ['IMAGE_HTTP_ERROR', 'IMAGE_NETWORK_ERROR', 'IMAGE_TIMEOUT', 'IMAGE_BODY_UNAVAILABLE', 'IMAGE_SIZE_LIMIT', 'IMAGE_FORMAT_UNSUPPORTED', 'IMAGE_DECODE_FAILED', 'IMAGE_ABORTED', 'IMAGE_REFERENCE_UNAVAILABLE', 'IMAGE_REFERENCE_UNSUPPORTED', 'IMAGE_URL_UNSUPPORTED', 'IMAGE_DATA_INVALID', ...bridgeFailureCodes, 'IMAGE_RESPONSE_INVALID'];
-                const code = known.includes(error.imageDiagnostic?.code) ? error.imageDiagnostic.code : phase === 'reference' ? 'IMAGE_REFERENCE_UNAVAILABLE' : 'IMAGE_FETCH_FAILED';
-                const status = error.imageDiagnostic?.httpStatus;
-                const diagnostic = { code, ...(Number.isInteger(status) && status >= 100 && status <= 599 ? { httpStatus: status } : {}) };
-                const stage = error.imageDiagnostic?.requestStage, bytes = error.imageDiagnostic?.receivedBytes;
-                if (['request', 'headers', 'body', 'metadata'].includes(stage)) diagnostic.requestStage = stage;
-                if (Number.isInteger(bytes) && bytes >= 0 && bytes <= maxImageBytes + 1) diagnostic.receivedBytes = bytes;
-                if (error.imageDiagnostic?.transport === 'extension') diagnostic.transport = 'extension';
-                const failure = new Error(`Image ${processed + 1} of ${total} could not be embedded (${code}${diagnostic.httpStatus ? `, HTTP ${diagnostic.httpStatus}` : ''}; ${attempt} attempt${attempt > 1 ? 's' : ''}). No file was saved yet.`);
-                failure.imageEmbedFailed = true;
-                failure.mediaDiagnostic = { version: 4, phase, image: processed + 1, total, messagePosition: index + 1, referenceKind, attempts: attempt, download: diagnostic };
-                throw failure;
-              }
+            startImages(index, offset, prepared);
+            const result = await pending.get(key).result;
+            pending.delete(key);
+            check();
+            if (result.error) {
+              const detail = result.error.mediaDiagnostic, code = detail?.download?.code;
+              if (!warn || !code || signal.aborted || code === 'IMAGE_ABORTED') throw result.error;
+              failedImages.set(key, code);
+              omit(entry, code, detail);
+              continue;
             }
+            image = result.image;
           }
-          prepared.set(key, image);
-          if ([...prepared.values()].reduce((sum, item) => sum + item.width * item.height, 0) > maxTotalPixels) {
+          const area = prepared.has(key) ? 0 : image.width * image.height;
+          if (messagePixels + area > maxTotalPixels) {
+            if (warn) { omit(entry, 'IMAGE_PIXEL_LIMIT'); continue; }
             throw new Error('Images in one message exceed the pixel limit for a part. No file was saved.');
           }
           const html = `<figure class="export-api-figure"><img class="export-api-image" src="${image.src}" alt="${escape(entry.alt || 'Image')}" width="${image.width}" height="${image.height}"></figure>`;
-          messageCharacters += html.length - entry.placeholder.length;
-          if (messageCharacters > messageLimit) throw new Error('Images in one message exceed the single-part memory limit. No file was saved.');
-          message.html = message.html.replace(entry.placeholder, html);
+          const nextCharacters = messageCharacters + html.length - entry.placeholder.length;
+          if (nextCharacters > messageLimit) {
+            if (warn) { omit(entry, 'IMAGE_SIZE_LIMIT'); continue; }
+            throw new Error('Images in one message exceed the single-part memory limit. No file was saved.');
+          }
+          prepared.set(key, image);
+          messagePixels += area; messageOccurrences++; messageCharacters = nextCharacters;
+          message.html = message.html.replace(entry.placeholder, () => html);
           processed++;
         }
+        source[index] = null; // Staged messages must not remain reachable here.
         delete message.media;
         if (messageCharacters > messageLimit) throw new Error('One message exceeds the single-part memory limit. No file was saved.');
         let newPixels = [...prepared].reduce((sum, [key, image]) => sum + (cache.has(key) ? 0 : image.width * image.height), 0);
@@ -397,10 +525,11 @@
         }
         for (const [key, image] of prepared) cache.set(key, image);
         partMessages.push(message); characters += messageCharacters; pixels += newPixels; occurrences += messageOccurrences;
+        recordWarnings(data, message, index);
         completedMessages++; completedImages += messageOccurrences;
       }
       check();
-      if (total) data.embeddedImages = processed;
+      if (total) data.embeddedImages = completedImages;
       if (parts) {
         await flush();
         data.multipart = { parts, messages: messageCount };
@@ -422,7 +551,7 @@
         }
       }
       throw error;
-    } finally { cache.clear(); }
+    } finally { cache.clear(); pending.clear(); }
   }
-  window.ChatArchiveApiMedia = { embed, inspect, allowedUrl, loadImage };
+  window.ChatArchiveApiMedia = { embed, inspect, allowedUrl, loadImage, recordWarnings, htmlImageWindow };
 })();

@@ -364,13 +364,18 @@ test('sandbox image resolution is tied to the conversation and message', async (
   } finally { f.close(); }
 });
 
-test('failed downloads and oversized image dimensions stop rather than silently omit images', async () => {
+test('bad downloads and oversized images are marked in HTML and remain strict for PDF', async () => {
   const f = fixture();
   try {
     const huge = Buffer.from(png); huge.writeUInt32BE(100000, 16); huge.writeUInt32BE(100000, 20);
     for (const response of [() => new Response('private failure', { status: 403 }), () => new Response(huge), () => new Response('not an image')]) {
       f.w.fetch = async url => url.endsWith('/session') ? json({}) : url.endsWith(`/conversation/${ID}`) ? json(raw(['![Image](https://images.example.com/p.png)'])) : response();
-      await assert.rejects(f.w.ChatArchiveApi.collect(options(), () => {}), /Image 1 of 1.*No file was saved/);
+      await assert.rejects(f.w.ChatArchiveApi.collect(options('pdf'), () => {}), /Image 1 of 1.*No file was saved/);
+      const { data } = await f.w.ChatArchiveApi.collect(options(), () => {});
+      assert.equal(data.embeddedImages, 0);
+      assert.equal(data.htmlWarnings.total, 1);
+      assert.match(data.messages[0].html, /Image unavailable/);
+      assert.doesNotMatch(JSON.stringify(data), /private failure|images.example.com|export-image-placeholder/);
     }
   } finally { f.close(); }
 });
@@ -503,7 +508,7 @@ test('generated-image fallback reports only bounded structural data from the act
     r.mapping.answer.parent = 'tool';
     r.mapping.offBranch = { id: 'offBranch', parent: 'root', message: { author: { role: 'tool' }, content: { parts: [{ content_type: 'image_asset_pointer' }] } } };
     f.w.fetch = async url => url.endsWith('/session') ? json({ accessToken: 'PRIVATE_TOKEN' }) : json(r);
-    const result = await f.w.ChatArchiveApi.collect(options(), () => {});
+    const result = await f.w.ChatArchiveApi.collect(options('pdf'), () => {});
     assert.match(result.fallback, /generated-image/);
     assert.equal(result.sourceDiagnostic.imageParts, 15);
     assert.equal(result.sourceDiagnostic.images.length, 12);
@@ -526,7 +531,7 @@ test('rich-reference failures report bounded types and field presence without ma
     refs.push({ type: 'image_v2', matched_text: token, images: [], items: [{ content_url: 'https://private.invalid/image', title: 'PRIVATE_IMAGE' }] });
     r.mapping.answer.message.metadata = { content_references: refs };
     f.w.fetch = async url => url.endsWith('/session') ? json({ accessToken: 'PRIVATE_TOKEN' }) : json(r);
-    let result = await f.w.ChatArchiveApi.collect(options(), () => {});
+    let result = await f.w.ChatArchiveApi.collect(options('pdf'), () => {});
     assert.match(result.fallback, /image gallery/);
     let report = result.sourceDiagnostic;
     assert.equal(report.marker, 'cite'); assert.equal(report.context, 'assistant');
@@ -537,13 +542,13 @@ test('rich-reference failures report bounded types and field presence without ma
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE|private\.invalid|https:/);
 
     r.mapping.answer.message.metadata.content_references = [{ type: 'PRIVATE_TYPE', matched_text: token }];
-    result = await f.w.ChatArchiveApi.collect(options(), () => {});
+    result = await f.w.ChatArchiveApi.collect(options('pdf'), () => {});
     assert.equal(result.sourceDiagnostic.matchingReferenceCount, 1);
     assert.equal(result.sourceDiagnostic.references[0].type, 'other');
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
 
     r.mapping.answer.message.content.parts = ['PRIVATE_TEXT \uE200PRIVATE_KIND\uE202PRIVATE_PAYLOAD\uE201'];
-    result = await f.w.ChatArchiveApi.collect(options(), () => {});
+    result = await f.w.ChatArchiveApi.collect(options('pdf'), () => {});
     assert.equal(result.sourceDiagnostic.marker, 'other'); assert.equal(result.sourceDiagnostic.matchingReferenceCount, 0);
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
   } finally { f.close(); }
@@ -556,7 +561,7 @@ test('missing saved-activity references are identified separately from response 
     r.mapping.answer.message.channel = 'commentary';
     r.mapping.answer.message.content.content_type = 'text';
     f.w.fetch = async url => url.endsWith('/session') ? json({ accessToken: 'PRIVATE_TOKEN' }) : json(r);
-    const result = await f.w.ChatArchiveApi.collect({ ...options(), includeActivity: true }, () => {});
+    const result = await f.w.ChatArchiveApi.collect({ ...options('pdf'), includeActivity: true }, () => {});
     assert.match(result.fallback, /rich content/); assert.equal(result.sourceDiagnostic.context, 'activity');
     assert.equal(result.sourceDiagnostic.marker, 'entity'); assert.equal(result.sourceDiagnostic.referenceCount, 0);
     assert.equal(result.sourceDiagnostic.matchingReferenceCount, 0);
@@ -583,12 +588,16 @@ test('Stop aborts a pending image download instead of falling back or returning 
   } finally { f.close(); }
 });
 
-test('embedded images must decode successfully before a direct HTML result is returned', async () => {
+test('failed decoding never embeds corrupt bytes or aborts the rest of the HTML', async () => {
   const f = fixture();
   try {
     f.w.Image = class { async decode() { throw Error('corrupt image'); } };
     f.w.fetch = async url => url.endsWith('/session') ? json({}) : url.endsWith(`/conversation/${ID}`) ? json(raw(['![Image](https://images.example.com/broken.png)'])) : new Response(png);
-    await assert.rejects(f.w.ChatArchiveApi.collect(options(), () => {}), /Image 1 of 1.*No file was saved/);
+    const { data } = await f.w.ChatArchiveApi.collect(options(), () => {});
+    assert.equal(data.htmlWarnings.total, 1);
+    assert.equal(data.messages[0].htmlWarnings.IMAGE_DECODE_FAILED, 1);
+    assert.doesNotMatch(data.messages[0].html, /<img|base64|broken.png/);
+    await assert.rejects(f.w.ChatArchiveApi.collect(options('pdf'), () => {}), /Image 1 of 1.*No file was saved/);
   } finally { f.close(); }
 });
 
@@ -620,25 +629,32 @@ test('more than 16 Mi characters of images split while preserving bytes without 
     assert.ok(parts.every(p => p.size < 12 * 1024 * 1024));
     assert.ok(parts.reduce((sum, p) => sum + p.size, 0) > 16 * 1024 * 1024);
     assert.ok(parts.every(part => part.captions.length === 0));
-    assert.equal(maximum, 1);
+    assert.equal(maximum, 3, 'independent transfers overlap even when the results require two parts');
   } finally { f.close(); }
 });
 
-test('staging failure stops without preparing subsequent messages or returning a partial success', async () => {
+test('a staging failure aborts lookahead and stops before any further batch or partial success', async () => {
   const f = fixture();
   try {
     // Use the production pixel threshold; no large raster allocation is needed.
     const big = Buffer.from(png); big.writeUInt32BE(4000, 16); big.writeUInt32BE(4000, 20);
-    const r = chain(['first', 'second', 'third'].map(id => imageMessage(id, 'user', `sediment://${id}`)));
-    let images = 0;
-    f.w.fetch = async url => {
+    const r = chain(Array.from({ length: 10 }, (_, i) => imageMessage('m' + i, 'user', 'sediment://image' + i)));
+    let images = 0, aborted = 0;
+    f.w.fetch = async (url, init) => {
       if (url.endsWith('/session')) return json({});
       if (url.endsWith(`/conversation/${ID}`)) return json(r);
       if (url.endsWith('/download')) return json({ download_url: url.replace('/download', '/image') });
-      images++; return new Response(big);
+      if (++images <= 2) return new Response(big);
+      return new Promise((_, reject) => init.signal.addEventListener('abort', () => {
+        aborted++; reject(Error('Cancelled'));
+      }, { once: true }));
     };
-    await assert.rejects(f.w.ChatArchiveApi.collect(options(), () => {}, () => {}, async () => { throw Error('Disk quota fixture'); }), /Disk quota fixture/);
-    assert.equal(images, 2);
+    await assert.rejects(f.w.ChatArchiveApi.collect(options(), () => {}, () => {}, async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      throw Error('Disk quota fixture');
+    }), /Disk quota fixture/);
+    assert.equal(images, 5, 'one consumed image and four in the current window');
+    assert.equal(aborted, 3, 'all unfinished downloads are cancelled');
   } finally { f.close(); }
 });
 
@@ -659,12 +675,16 @@ test('Stop and image errors retain only complete messages, never a partially emb
         if (url.endsWith('/download')) return json({ download_url: url.replace('/download', '/image') });
         fetchedImages++;
         if (url.endsWith('/second-b/image')) {
-          if (reason === 'stop') { stopped = true; throw Error('PRIVATE_ERROR'); }
+          if (reason === 'stop') {
+            // Wait for the first message to commit. Requests now start together.
+            await new Promise(resolve => setImmediate(resolve));
+            stopped = true; throw Error('PRIVATE_ERROR');
+          }
           return new Response('PRIVATE_RESPONSE', { status: 503 });
         }
         return new Response(png);
       };
-      await assert.rejects(f.w.ChatArchiveApi.collect(options(), check), error => {
+      await assert.rejects(f.w.ChatArchiveApi.collect(options(reason === 'stop' ? 'html' : 'pdf'), check), error => {
         assert.equal(reason === 'stop' ? error.exportStopped : error.imageEmbedFailed, true);
         const partial = error.partialData;
         assert.deepEqual(Array.from(partial.messages, message => message.id), ['first']);
@@ -681,7 +701,7 @@ test('Stop and image errors retain only complete messages, never a partially emb
         }
         return true;
       });
-      assert.equal(fetchedImages, reason === 'reference' ? 2 : reason === 'http' ? 5 : 3);
+      assert.equal(fetchedImages, reason === 'reference' ? 2 : reason === 'http' ? 5 : 4);
     } finally { f.close(); }
   }
 });
@@ -699,7 +719,11 @@ test('stopped multipart preparation keeps acknowledged parts once and flushes th
         if (url.endsWith('/download')) return json({ download_url: url.replace('/download', '/image') });
         images++;
         if (url.endsWith('/third/image') && point !== 'during-stage') {
-          if (point !== 'image-error') stopped = true;
+          if (point !== 'image-error') {
+            // Stop while the third image is pending after the first disk write.
+            await new Promise(resolve => setImmediate(resolve));
+            stopped = true;
+          }
           return new Response('Unavailable', { status: 403 });
         }
         return new Response(big);
@@ -710,7 +734,7 @@ test('stopped multipart preparation keeps acknowledged parts once and flushes th
         parts.push(Array.from(data.messages, message => message.id)); flags.push(options.stopped);
         if (point === 'during-stage') stopped = true;
       };
-      await assert.rejects(f.w.ChatArchiveApi.collect(options(), check, () => {}, onPart), error => {
+      await assert.rejects(f.w.ChatArchiveApi.collect(options(point === 'image-error' ? 'pdf' : 'html'), check, () => {}, onPart), error => {
         if (point === 'disk-error') { assert.match(error.message, /Disk write failed/); assert.equal(error.partialData, undefined); return true; }
         const expected = 2;
         assert.equal(error.partialData.multipart.parts, expected); assert.equal(error.partialData.multipart.messages, expected);

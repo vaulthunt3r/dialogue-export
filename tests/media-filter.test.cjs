@@ -11,7 +11,7 @@ function fixture(body) {
   const clock = FakeTimers.withGlobal(w).install({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   w.matchMedia = () => ({ matches: false });
   w.browser = { runtime: { onMessage: { addListener: fn => { listener = fn; } }, sendMessage: async req => { sent.push(req); return { ok: true }; } } };
-  for (const file of ['content/media.js', 'content/extract.js', 'content/content.js', 'shared/renderers.js']) w.eval(read(file));
+  for (const file of ['content/media.js', 'content/api-media.js', 'content/extract.js', 'content/content.js', 'shared/renderers.js']) w.eval(read(file));
   return { w, clock, sent, send: req => listener(req), close() { w.dispatchEvent(new w.Event('pagehide')); clock.uninstall(); w.close(); } };
 }
 function imageState(img, ready = false) {
@@ -79,13 +79,14 @@ test('small content and icon-styled attachments still wait and export with the r
   } finally { f.close(); }
 });
 
-test('a broken unclassified content image still fails, even with empty alt and tiny dimensions', async () => {
+test('a broken content image is marked in HTML even with empty alt and tiny dimensions', async () => {
   const f = fixture('<p>Text</p><img src="https://example.com/content.png" width="1" height="1" alt="">');
   try {
     imageState(f.w.document.querySelector('img'));
     const { status, output } = await exportFixture(f);
-    assert.equal(status.state, 'error'); assert.match(status.label, /An image failed to load/);
-    assert.equal(output, undefined);
+    assert.equal(status.state, 'done'); assert.match(status.label, /1 warning/);
+    assert.match(output.data.messages[0].html, /Text.*Image unavailable/);
+    assert.equal(output.data.messages[0].htmlWarnings.IMAGE_LOAD_FAILED, 1);
   } finally { f.close(); }
 });
 
@@ -128,7 +129,8 @@ test('a normal image named favicon or a lookalike host is not discarded', async 
     try {
       imageState(f.w.document.querySelector('img'));
       const { status } = await exportFixture(f);
-      assert.equal(status.state, 'error'); assert.equal(status.mediaDiagnostic.phase, 'load');
+      assert.equal(status.state, 'done'); assert.equal(status.mediaDiagnostic.phase, 'load');
+      assert.equal(status.warnings, 1);
     } finally { f.close(); }
   }
 });
@@ -139,7 +141,7 @@ test('failure metadata survives removal of the offending node without including 
     const img = f.w.document.querySelector('img'); imageState(img);
     const { status } = await exportFixture(f);
     img.remove();
-    assert.equal(status.state, 'error');
+    assert.equal(status.state, 'done'); assert.equal(status.warnings, 1);
     const diagnostic = f.w.document.querySelector('.chat-archive-image-diagnostic pre').textContent;
     assert.doesNotMatch(diagnostic, /PRIVATE|private\.invalid|https:\/\//);
     assert.equal(JSON.parse(diagnostic).phase, 'load');

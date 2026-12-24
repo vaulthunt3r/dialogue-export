@@ -299,15 +299,14 @@ test('all eight rendered messages verified against the API branch export without
   } finally { f.close(); }
 });
 
-test('rendered branch verification rejects missing, duplicated and reordered messages', async () => {
-  for (const change of ['missing', 'duplicate', 'reordered', 'changed-during-images']) {
+test('rendered branch verification rejects duplicated, reordered and foreign messages even in resilient HTML', async () => {
+  for (const change of ['duplicate', 'reordered', 'changed-during-images']) {
     const f = fixture(URL, true);
     try {
       eightVisualMessages(f);
       const main = f.w.document.querySelector('main');
       const mutate = () => {
-        if (change === 'missing') main.querySelector('[data-chatgpt-selection-message-id="m1"]').remove();
-        else if (change === 'duplicate') main.lastElementChild.setAttribute('data-chatgpt-selection-message-id', 'm5');
+        if (change === 'duplicate') main.lastElementChild.setAttribute('data-chatgpt-selection-message-id', 'm5');
         else if (change === 'reordered') main.prepend(main.lastElementChild);
         else main.lastElementChild.setAttribute('data-chatgpt-selection-message-id', 'foreign-after-image-load');
       };
@@ -356,12 +355,20 @@ test('a rich answer mixed with generated tool images in the same turn does not g
       content:{content_type:'multimodal_text',parts:[{content_type:'image_asset_pointer',asset_pointer:'file-service://image-1'}]}
     });raw.mapping.m2.parent='generated';
     let calls=0;
-    const result=await f.api.collect({outputFormat:'html'},()=>{},()=>{},undefined,async()=>{calls++;return new Map();});
+    const result=await f.api.collect({outputFormat:'pdf'},()=>{},()=>{},undefined,async()=>{calls++;return new Map();});
     assert.equal(result.data,undefined);assert.equal(result.pageMessages,null);assert.equal(calls,0);
     assert.match(result.fallback,/unsupported layout, expression or reference/);
     assert.equal(result.sourceDiagnostic.renderedPlan.reason, 'rendered-generated-image-mix');
     assert.equal(result.sourceDiagnostic.renderedPlan.renderedAnswers, 1);
     assert.equal(result.sourceDiagnostic.renderedPlan.generatedImageMessages, 1);
+    f.w.fetch = async url => url.endsWith('/session') ? json({}) : url.endsWith('/download') ? json({}, 404) : json(raw);
+    const { data } = await f.api.collect({outputFormat:'html'},()=>{},()=>{},undefined,async()=>{calls++;return new Map();});
+    assert.equal(calls, 0);
+    assert.equal(data.messages.length, 9);
+    assert.equal(data.messages[1].htmlWarnings.IMAGE_REFERENCE_NOT_FOUND, 1);
+    assert.equal(data.messages[2].id, 'generated');
+    assert.match(data.messages[2].html, /Image unavailable/);
+    assert.equal(data.messages.at(-1).id, 'm7');
   }finally{f.close();}
 });
 
@@ -399,7 +406,7 @@ test('an exactly identified rendered answer does not require page identifiers fo
   }
 });
 
-test('unmatched rendered answers report fixed reasons and counts without conversation data', async () => {
+test('strict PDF matching reports fixed reasons and counts without conversation data', async () => {
   for (const failure of ['missing', 'ambiguous', 'role', 'changed-during-images']) {
     const f = fixture(URL, true);
     try {
@@ -410,7 +417,7 @@ test('unmatched rendered answers report fixed reasons and counts without convers
       if (failure === 'ambiguous') main.firstElementChild.setAttribute('data-chatgpt-search-message-ids', '["m0","PRIVATE_ID"]');
       if (failure === 'role') card.setAttribute('data-message-author-role', 'user');
       if (failure === 'changed-during-images') f.w.ChatArchiveMedia = { beginExport() {}, endExport() {}, preserve() {}, waitForImages: async () => { card.remove(); } };
-      await f.w.receive({ type: 'BEGIN_EXPORT', job: { format: 'html', filename: 'test.html', options: {} } });
+      await f.w.receive({ type: 'BEGIN_EXPORT', job: { format: 'pdf', filename: 'test.pdf', options: {} } });
       await f.clock.tickAsync(100);
       const status = (await f.w.receive({ type: 'PING' })).exportStatus;
       assert.equal(status.state, 'error');
@@ -448,13 +455,13 @@ test('loading a failed inline reference answer allows all eight messages to expo
     await f.w.receive({ type: 'BEGIN_EXPORT', job: { format: 'html', filename: 'test.html', options: {} } });
     await f.clock.tickAsync(100);
     const status = (await f.w.receive({ type: 'PING' })).exportStatus;
-    assert.equal(status.state, 'error'); assert.match(status.label, /Message 2/);
+    assert.equal(status.state, 'done'); assert.match(status.label, /1 warning/);
     const diagnostic = clone(status.sourceDiagnostic);
-    assert.equal(diagnostic.component, 'Cite'); assert.equal(diagnostic.code, 'CITATION_REFS_INVALID');
-    assert.equal(diagnostic.messagePosition, 2);
-    assert.equal(diagnostic.renderedMatch.expectedMessages, 8); assert.equal(diagnostic.renderedMatch.mountedMessages, 6);
-    assert.deepEqual(diagnostic.renderedMatch.missingMessagePositions, [2]);
-    assert.equal(f.sent.some(request => request.type === 'EXPORT_READY'), false);
+    assert.equal(diagnostic.examples[0].codes.CITATION_REFS_INVALID, 1);
+    assert.equal(diagnostic.examples[0].messagePosition, 2);
+    const first = f.sent.find(request => request.type === 'EXPORT_READY').data;
+    assert.equal(first.messages.length, 8);
+    assert.match(first.messages[1].html, /Instructions .*Source link unavailable/);
     main.insertAdjacentHTML('afterbegin', '<div data-chatgpt-selection-message-id="m1"><p>Instructions <a href="https://example.com/docs">Documentation</a></p></div>');
     const pending = f.w.receive({ type: 'COLLECT', options: { outputFormat: 'html', includeLinks: true } });
     const settled = pending.then(value => ({ value }), error => ({ error }));

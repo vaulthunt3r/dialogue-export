@@ -44,7 +44,11 @@ const { pathToFileURL } = require('node:url');
     `browser.runtime.onMessage.addListener(async (request, sender = {}) => {
       if(request.type==='FIXTURE_BEGIN') return browser.tabs.sendMessage(sender.tab.id,{type:'BEGIN_EXPORT',job:request.job});
       if(request.type==='FIXTURE_PING') return browser.tabs.sendMessage(sender.tab.id,{type:'PING'});
-      if(request.type==='FIXTURE_JOBS') return ChatArchiveParts.allJobs();`));
+      if(request.type==='FIXTURE_JOBS') return ChatArchiveParts.allJobs();
+      if(request.type==='FIXTURE_LAST') {
+        const [item] = await browser.downloads.search({id:request.id});
+        return item?.state==='complete' && item.filename.endsWith('parts-fixture-part-002-of-002.html');
+      }`));
   for (const file of ['content/chatgpt-api.js', 'content/extract.js']) {
     const dest = path.join(extension, file); fs.writeFileSync(dest, fs.readFileSync(dest, 'utf8').replaceAll('https://chatgpt.com', origin));
   }
@@ -59,11 +63,13 @@ const { pathToFileURL } = require('node:url');
     try {
       const results=[];
       for(const format of ['html','pdf']) {
-        const started=await browser.runtime.sendMessage({type:'FIXTURE_BEGIN',job:{format,filename:'parts-fixture.'+format,options:{includeTitle:true,compactPagination:true,includeImageDetails:true}}});
+        const started=await browser.runtime.sendMessage({type:'FIXTURE_BEGIN',job:{format,filename:(format==='html'?'Chats/Work/':'')+'parts-fixture.'+format,options:{includeTitle:true,compactPagination:true,includeImageDetails:true}}});
         if(!started.ok) throw Error(started.error);
         let ping;
         for(let i=0;i<400;i++) { await new Promise(r=>setTimeout(r,100));ping=await browser.runtime.sendMessage({type:'FIXTURE_PING'});if(!ping.activeExport)break; }
         if(ping.exportStatus.state!=='done') throw Error(ping.exportStatus.label);
+        if(format==='html' && (!Number.isSafeInteger(ping.exportStatus.downloadId) ||
+          !await browser.runtime.sendMessage({type:'FIXTURE_LAST',id:ping.exportStatus.downloadId}))) throw Error('Last saved part not found by ID');
         results.push({format,status:ping.exportStatus.label,jobs:(await browser.runtime.sendMessage({type:'FIXTURE_JOBS'})).length});
       }
       await fetch('/report',{method:'POST',body:JSON.stringify({results})});
@@ -92,17 +98,20 @@ const { pathToFileURL } = require('node:url');
     await command('browsingContext.navigate', { context, url: `${origin}/c/${id}`, wait: 'complete' });
     const report = await Promise.race([reportPromise, new Promise((_, reject) => { reportTimer = setTimeout(() => reject(Error('Multipart export timed out')), 60000); })]);
     assert.equal(report.error, undefined, report.error);
+    assert.doesNotMatch(report.results[0].status, /to Downloads/);
     assert.match(report.results[0].status, /2 HTML parts saved/); assert.equal(report.results[0].jobs, 0);
     assert.match(report.results[1].status, /2 parts/); assert.equal(report.results[1].jobs, 1);
-    const files = fs.readdirSync(downloads).filter(file => file.endsWith('.html')).sort(); assert.equal(files.length, 2);
+    assert.equal(fs.readdirSync(downloads).filter(file => file.endsWith('.html')).length, 0);
+    const destination = path.join(downloads, 'Chats', 'Work');
+    const files = fs.readdirSync(destination).filter(file => file.endsWith('.html')).sort(); assert.equal(files.length, 2);
     const expectedHash = createHash('sha256').update(bytes).digest('hex'); let imageCount = 0;
     for (let i = 0; i < files.length; i++) {
-      const html = fs.readFileSync(path.join(downloads, files[i]), 'utf8');
+      const html = fs.readFileSync(path.join(destination, files[i]), 'utf8');
       assert.ok(html.length < 16 * 1024 * 1024); assert.match(html, new RegExp(`Part ${i + 1} of 2`)); assert.doesNotMatch(html, /FIXTURE_SECRET|Fixture text 1/);
       for (const match of html.matchAll(/src="data:image\/png;base64,([^"]+)"/g)) {
         assert.equal(createHash('sha256').update(Buffer.from(match[1], 'base64')).digest('hex'), expectedHash); imageCount++;
       }
-      fs.copyFileSync(path.join(downloads, files[i]), path.join(out, files[i]));
+      fs.copyFileSync(path.join(destination, files[i]), path.join(out, files[i]));
     }
     assert.equal(imageCount, 3);
     const tree = await command('browsingContext.getTree', {});
@@ -136,7 +145,7 @@ const { pathToFileURL } = require('node:url');
     const status = await command('script.evaluate', { target: { context, sandbox: 'fixture' }, expression: 'true', awaitPromise: true });
     assert.equal(status.result.value, true);
     const result = { firefox: session.capabilities.browserVersion, files, embeddedImages: imageCount, originalRasterHashesMatch: true,
-      parts: 2, printNextAndPrevious: true, htmlTemporaryStoreCleared: report.results[0].jobs === 0, temporaryProfileOnly: true, requests: requests.length };
+      parts: 2, lastDownloadVerified: true, printNextAndPrevious: true, htmlTemporaryStoreCleared: report.results[0].jobs === 0, temporaryProfileOnly: true, requests: requests.length };
     fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify(result, null, 2)); console.log(JSON.stringify(result));
   } finally {
     clearTimeout(reportTimer); ws?.close(); proc.kill(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));

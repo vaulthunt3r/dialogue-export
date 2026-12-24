@@ -10,6 +10,23 @@ function fixture(body) {
   return dom;
 }
 
+test('ChatGPT HTML selection marks broken page media and keeps other content without changing the page', async () => {
+  const dom = fixture('<p>Before</p><picture><source srcset="https://example.org/preview"><img src="https://example.org/expired.png"></picture><p>After</p>');
+  const w = dom.window;
+  try {
+    const node = w.document.querySelector('[data-chatgpt-selection-message-id]');
+    node.dataset.chatArchiveSelected = 'true';
+    const original = node.innerHTML;
+    Object.defineProperty(node.querySelector('img'), 'complete', { value: true });
+    await w.ChatArchiveMedia.waitForImages(() => [node], { allowUnavailable: true });
+    const [answer] = w.ChatArchiveExtractor.collect({ outputFormat: 'html', selectedOnly: true }).messages;
+    assert.equal(answer.htmlWarnings.IMAGE_LOAD_FAILED, 1);
+    assert.match(answer.html, /Before.*Image unavailable.*After/s);
+    assert.doesNotMatch(answer.html, /expired|preview/);
+    assert.equal(node.innerHTML, original);
+  } finally { w.close(); }
+});
+
 test('status cards retain four inline vector icons and thin padded separators with either image setting', () => {
   const d = fixture(fs.readFileSync(path.join(__dirname, 'fixtures/status-card.html'), 'utf8') + `<img src="${pixel}" alt="Following attachment">`);
   try {
@@ -52,7 +69,11 @@ test('semantic icon capture sanitizes handlers and still excludes hidden icons a
       assert.equal(output.window.document.querySelector('button,svg'), null);
     } finally { output.window.close(); }
     d.window.document.querySelector('svg').insertAdjacentHTML('beforeend', '<use href="https://example.invalid/icon.svg#x"/>');
-    assert.throws(() => d.window.ChatArchiveExtractor.collect({ outputFormat: 'html' }), /unsupported visual/);
+    const [message] = d.window.ChatArchiveExtractor.collect({ outputFormat: 'html' }).messages;
+    assert.equal(message.htmlWarnings.ICON_UNSUPPORTED, 1);
+    assert.match(message.html, /Status.*Icon unavailable.*After icons/s);
+    assert.doesNotMatch(message.html, /example.invalid|<svg/);
+    assert.throws(() => d.window.ChatArchiveExtractor.collect({ outputFormat: 'pdf' }), /unsupported visual/);
   } finally { d.window.close(); }
 });
 

@@ -15,10 +15,11 @@ async function notifyExport(request, failed = false) {
   try {
     if (!await browser.permissions.contains({ permissions: ['notifications'] })) return;
     const parts = Number.isSafeInteger(request.parts) && request.parts > 1 ? request.parts : 1;
-    const message = (request.partial === true ? 'Partial export. ' : '') + (failed ? 'Export stopped. Open Dialogue Export for details.'
+    const message = (request.partial === true ? 'Partial export. ' : '') +
+      (request.warnings === true ? 'Some content was unavailable. See marked messages. ' : '') + (failed ? 'Export stopped. Open Dialogue Export for details.'
       : request.format === 'pdf' ? `PDF layout ready${parts > 1 ? `: ${parts} parts` : ''}. Save from the print page.`
-      : request.format === 'html' && parts > 1 ? `${parts} HTML parts saved to Downloads.`
-      : 'File sent to Firefox. Check the save dialog or Downloads.');
+      : request.format === 'html' && parts > 1 ? `${parts} HTML parts saved. Find them in the Firefox downloads list.`
+      : 'File saved. Use Show in folder in the export menu to locate it.');
     await browser.notifications.create('dialogue-export-result', { type: 'basic', iconUrl: browser.runtime.getURL('icons/icon-96.png'), title: 'Dialogue Export', message });
   } catch (_) { /* Permission revocation or OS notification failure cannot fail an export. */ }
 }
@@ -38,7 +39,7 @@ function reserveContent(content) {
   return () => { if (!released) { released = true; retainedCharacters -= size; } };
 }
 
-async function download(content, mime, filename, saveAs = true) {
+async function download(content, mime, filename, saveAs = false) {
   const release = reserveContent(content);
   let url, timer, downloadId;
   const dispose = () => {
@@ -63,22 +64,22 @@ async function download(content, mime, filename, saveAs = true) {
 async function waitForDownload(id, signal) {
   return new Promise((resolve, reject) => {
     let timer;
-    const cleanup = () => { clearTimeout(timer); browser.downloads.onChanged.removeListener(changed); signal.removeEventListener('abort', abort); };
+    const cleanup = () => { clearTimeout(timer); browser.downloads.onChanged.removeListener(changed); signal?.removeEventListener('abort', abort); };
     const finish = error => { cleanup(); error ? reject(error) : resolve(); };
     const abort = () => { browser.downloads.cancel(id).catch(() => {}); finish(new Error('Multipart export stopped.')); };
     const changed = delta => {
       if (delta.id !== id) return;
       if (delta.state?.current === 'complete') finish();
-      else if (delta.state?.current === 'interrupted' || delta.error) finish(new Error('Firefox interrupted a part download.'));
+      else if (delta.state?.current === 'interrupted' || delta.error) finish(new Error('Firefox interrupted the download.'));
     };
     browser.downloads.onChanged.addListener(changed);
-    signal.addEventListener('abort', abort, { once: true });
-    timer = setTimeout(() => { browser.downloads.cancel(id).catch(() => {}); finish(new Error('The part download did not finish in time.')); }, 10 * 60 * 1000);
-    if (signal.aborted) { abort(); return; }
+    signal?.addEventListener('abort', abort, { once: true });
+    timer = setTimeout(() => { browser.downloads.cancel(id).catch(() => {}); finish(new Error('The download did not finish in time.')); }, 10 * 60 * 1000);
+    if (signal?.aborted) { abort(); return; }
     browser.downloads.search({ id }).then(([item]) => {
       if (item?.state === 'complete') finish();
-      else if (!item || item.state === 'interrupted') finish(new Error('Firefox did not complete the part download.'));
-    }, () => finish(new Error('Could not verify the part download.')));
+      else if (!item || item.state === 'interrupted') finish(new Error('Firefox did not complete the download.'));
+    }, () => finish(new Error('Could not verify the download.')));
   });
 }
 
@@ -158,19 +159,19 @@ browser.runtime.onMessage.addListener(async (request, sender = {}) => {
       return { ok: true };
     }
     if (typeof request.id !== 'string' || !/^[\w-]{1,80}$/.test(request.id)) return { ok: false, code: 'IMAGE_REQUEST_REJECTED' };
-    const owner = ownerOf(sender);
+    // Concurrent previews share a tab, but each has its own cancellation ID.
+    const key = `${ownerOf(sender)}:${request.id}`;
     if (request.type === 'PAGE_IMAGE_CANCEL') {
-      const pending = pageImageRequests.get(owner);
-      if (pending?.id === request.id) pending.controller.abort();
+      pageImageRequests.get(key)?.controller.abort();
       return { ok: true };
     }
     try { image = new URL(request.url); } catch (_) { return { ok: false, code: 'IMAGE_REQUEST_REJECTED' }; }
     if (typeof request.url !== 'string' || request.url.length > 8192 || image.origin !== 'https://images.openai.com' ||
         image.username || image.password || !/^\/(?:static-rsc-\d+\/|thumbnails\/)/.test(image.pathname)) return { ok: false, code: 'IMAGE_REQUEST_REJECTED' };
-    if (pageImageRequests.has(owner) || pageImageRequests.size >= 2) return { ok: false, code: 'IMAGE_FETCH_BUSY' };
+    if (pageImageRequests.has(key) || pageImageRequests.size >= ChatArchiveApiMedia.htmlImageWindow) return { ok: false, code: 'IMAGE_FETCH_BUSY' };
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 70000);
-    pageImageRequests.set(owner, { id: request.id, tabId: sender.tab.id, controller });
+    pageImageRequests.set(key, { tabId: sender.tab.id, controller });
     try {
       if (!await browser.permissions.contains({ origins: ['https://images.openai.com/*'] })) return { ok: false, code: 'IMAGE_PERMISSION_REQUIRED' };
       const result = await ChatArchiveApiMedia.loadImage(image.href, { signal: controller.signal,
@@ -187,19 +188,28 @@ browser.runtime.onMessage.addListener(async (request, sender = {}) => {
       if (Number.isInteger(bytes) && bytes >= 0 && bytes <= 8 * 1024 * 1024 + 1) diagnostic.receivedBytes = bytes;
       return { ok: false, code, diagnostic };
     }
-    finally { clearTimeout(timer); pageImageRequests.delete(owner); }
+    finally { clearTimeout(timer); pageImageRequests.delete(key); }
   }
   if (request.type?.startsWith('ARCHIVE_')) return ChatArchiveBulk.handle(request, sender, {
     acquire() { if (preparingFile) return false; preparingFile = true; return true; },
     release() { preparingFile = false; }, waitForDownload
   });
-  if (['PANEL_CONTEXT', 'PANEL_SIZE', 'PANEL_SEND', 'PANEL_NOTIFICATION_SETTINGS'].includes(request.type)) {
+  if (['PANEL_CONTEXT', 'PANEL_SIZE', 'PANEL_SEND', 'PANEL_SHOW_EXPORT', 'PANEL_NOTIFICATION_SETTINGS'].includes(request.type)) {
     // Embedded controls belong to their containing tab, not the active tab.
     if (sender.url !== browser.runtime.getURL('popup/popup.html?panel=1') || !Number.isInteger(sender.tab?.id)) return { ok: false };
     if (request.type === 'PANEL_CONTEXT') return { ok: true, tabId: sender.tab.id, notifications: await browser.permissions.contains({ permissions: ['notifications'] }) };
     if (request.type === 'PANEL_NOTIFICATION_SETTINGS') {
       await browser.tabs.create({ url: browser.runtime.getURL('popup/notifications.html') });
       return { ok: true };
+    }
+    if (request.type === 'PANEL_SHOW_EXPORT') {
+      // Embedded extension pages do not always have the downloads API.
+      // Get the ID from this tab's latest export, never from the caller.
+      const info = await browser.tabs.sendMessage(sender.tab.id, { type: 'PING' }, { frameId: 0 });
+      const status = info?.exportStatus;
+      if (info?.activeExport || !['done', 'error'].includes(status?.state) ||
+          !Number.isSafeInteger(status.downloadId) || status.downloadId < 0) return { ok: false };
+      return { ok: await browser.downloads.show(status.downloadId) };
     }
     if (request.type === 'PANEL_SEND') {
       if (!['PING', 'SET_PICKING', 'CLEAR_SELECTION', 'BEGIN_EXPORT', 'STOP_EXPORT', 'RESOLVE_STOP', 'PANEL_COLLAPSE'].includes(request.message?.type)) return { ok: false };
@@ -241,7 +251,7 @@ browser.runtime.onMessage.addListener(async (request, sender = {}) => {
           await waitForDownload(downloadId, controller.signal);
           await ChatArchiveParts.saved(request.id, owner, request.index);
           if (request.index === entry.count) await ChatArchiveParts.remove(request.id);
-          return { ok: true };
+          return { ok: true, downloadId };
         } finally { partDownloads.delete(request.id); preparingFile = false; }
       }
       if (request.type === 'EXPORT_PARTS_PRINT') {
@@ -254,7 +264,7 @@ browser.runtime.onMessage.addListener(async (request, sender = {}) => {
       if (request.type === 'GET_PRINT_PART') {
         if (!sender.url?.startsWith(browser.runtime.getURL('print/print.html'))) throw new Error('Print parts are available only in the extension print page.');
         const part = await ChatArchiveParts.part(request.id, request.index);
-        const content = ChatArchiveRenderers.html(part.data, part.job.options);
+        const content = ChatArchiveRenderers.html(part.data, { ...part.job.options, outputFormat: 'pdf' });
         checkSize(content.length);
         const entry = await ChatArchiveParts.job(request.id);
         await ChatArchiveParts.printing(request.id, entry.owner, sender.tab.id);
@@ -302,15 +312,17 @@ browser.runtime.onMessage.addListener(async (request, sender = {}) => {
       const renderFormat = job.format === 'pdf' ? 'html' : job.format;
       const content = ChatArchiveRenderers[renderFormat](data, job.options, job.format === 'pdf');
       checkSize(content.length);
+      let downloadId;
       if (job.format === 'pdf') {
         await openPrint({ content, filename, compactPagination: job.options.compactPagination === true, strictImages: data.collectionMethod === 'chatgpt-api' });
       } else {
         const mime = { txt: 'text/plain', md: 'text/markdown', html: 'text/html', json: 'application/json' }[job.format];
-        await download(content, mime, filename);
+        downloadId = await download(content, mime, filename);
+        await waitForDownload(downloadId);
       }
       await browser.action.setBadgeBackgroundColor({ color: '#111111' });
       await browser.action.setBadgeText({ text: '✓' });
-      return { ok: true };
+      return { ok: true, downloadId };
     } catch (error) {
       await browser.action.setBadgeBackgroundColor({ color: '#111111' });
       await browser.action.setBadgeText({ text: '!' });

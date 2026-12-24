@@ -8,6 +8,8 @@ const assert = require('node:assert/strict');
   const run = fs.mkdtempSync(path.join(out, 'run-'));
   const profile = path.join(run, 'profile'), extension = path.join(run, 'extension');
   fs.mkdirSync(profile); fs.mkdirSync(extension);
+  const downloads = path.join(run, 'downloads'); fs.mkdirSync(downloads);
+  fs.writeFileSync(path.join(profile, 'user.js'), `user_pref("browser.download.folderList",2);\nuser_pref("browser.download.dir",${JSON.stringify(downloads)});\nuser_pref("browser.download.useDownloadDir",true);`);
   const html = `<!doctype html><html class="light"><head><title>Reading app fixture</title><style>
     *{box-sizing:border-box}body{margin:0;font:18px/1.6 Arial;color:#111;background:#fff}nav{position:fixed;left:0;top:0;bottom:0;width:260px;padding:35px;background:#f6f6f6}nav p{margin-top:36px;color:#555}
     main{margin-left:260px;padding:70px 0 160px}article{width:min(760px,calc(100vw - 300px));margin:20px auto 50px}article[data-message-author-role=user]{background:#eee;border-radius:18px;padding:18px}h2{font-size:22px}form{position:fixed;bottom:25px;left:calc(260px + (100vw - 260px - min(760px,100vw - 300px))/2);width:min(760px,calc(100vw - 300px));border:1px solid #bbb;border-radius:28px;padding:13px 24px;background:#fff}#prompt-textarea{min-height:30px;color:#777}.dark body{background:#111;color:#eee}.dark nav,.dark form{background:#222;color:#eee}.dark article[data-message-author-role=user]{background:#333}
@@ -23,7 +25,10 @@ const assert = require('node:assert/strict');
   manifest.host_permissions=['http://127.0.0.1/*'];manifest.content_scripts[0].matches=['http://127.0.0.1/*'];
   manifest.web_accessible_resources[0].matches=['http://127.0.0.1/*'];
   for (const dir of ['content','shared','print','popup','icons','archive']) fs.cpSync(path.join(root,dir),path.join(extension,dir),{recursive:true});
-  fs.writeFileSync(path.join(extension,'background.js'),fs.readFileSync(path.join(root,'background.js'),'utf8').replace('browser.runtime.onMessage.addListener(async (request, sender = {}) => {',`browser.runtime.onMessage.addListener(async (request, sender = {}) => { if(request.type==='FIXTURE_SENDER')return {url:sender.url,tab:sender.tab?.id,frame:sender.frameId};`));
+  // Avoid launching a file manager. Use the production download flow.
+  fs.writeFileSync(path.join(extension,'background.js'),fs.readFileSync(path.join(root,'background.js'),'utf8')
+    .replace('await browser.downloads.show(status.downloadId)', '(await browser.downloads.search({id:status.downloadId})).some(d=>d.filename.endsWith(".html"))')
+    .replace('browser.runtime.onMessage.addListener(async (request, sender = {}) => {',`browser.runtime.onMessage.addListener(async (request, sender = {}) => { if(request.type==='FIXTURE_SENDER')return {url:sender.url,tab:sender.tab?.id,frame:sender.frameId};`));
   fs.writeFileSync(path.join(extension,'manifest.json'),JSON.stringify(manifest));
   const proc=spawn('C:/Program Files/Mozilla Firefox/firefox.exe',['--headless','--no-remote','--profile',profile,'--remote-debugging-port','9243'],{windowsHide:true,env:{...process.env,MOZ_REMOTE_ALLOW_SYSTEM_ACCESS:'1'}});
   let ws;
@@ -38,7 +43,7 @@ const assert = require('node:assert/strict');
     await command('browsingContext.setViewport',{context,viewport:{width:1920,height:1080},devicePixelRatio:1});
     await command('browsingContext.navigate',{context,url:origin+'/c/fixture',wait:'complete'});
     async function evaluate(ctx,expression){const r=await command('script.evaluate',{target:{context:ctx},expression,awaitPromise:true});if(r.type==='exception')throw Error(JSON.stringify(r));return r.result.value;}
-    async function wait(ctx,condition){const ok=await evaluate(ctx,`(async()=>{for(let i=0;i<100;i++){if(${condition})return true;await new Promise(r=>setTimeout(r,80));}return false;})()`);if(!ok)console.log(await evaluate(ctx,`(async()=>JSON.stringify({body:document.body.innerText,...(typeof browser!=='undefined'?await browser.runtime.sendMessage({type:'FIXTURE_SENDER'}):{})}))()`));assert.equal(ok,true,condition);}
+    async function wait(ctx,condition){const ok=await evaluate(ctx,`(async()=>{for(let i=0;i<100;i++){if(${condition})return true;await new Promise(r=>setTimeout(r,80));}return false;})()`);if(!ok)console.log(await evaluate(ctx,`(async()=>JSON.stringify({body:document.body.innerText,disabled:document.querySelector('#exportButton')?.disabled,show:document.querySelector('#showExport')?.hidden,download:typeof browser!=='undefined'?typeof browser.downloads?.show:'',...(typeof browser!=='undefined'?await browser.runtime.sendMessage({type:'FIXTURE_SENDER'}):{})}))()`));assert.equal(ok,true,condition);}
     async function snap(name){const r=await command('browsingContext.captureScreenshot',{context});fs.writeFileSync(path.join(out,name+'.png'),Buffer.from(r.data,'base64'));}
     async function frameContext(){for(let i=0;i<100;i++){const tree=await command('browsingContext.getTree',{});const found=tree.contexts.find(t=>t.context===context).children.find(c=>c.url.includes('popup/popup.html'));if(found)return found.context;await new Promise(r=>setTimeout(r,80));}throw Error('Panel frame did not load');}
     const measure=()=>evaluate(context,`JSON.stringify({chat:document.querySelector('article').getBoundingClientRect().toJSON(),dock:document.querySelector('.chat-archive-dock').getBoundingClientRect().toJSON(),composer:document.querySelector('form').getBoundingClientRect().toJSON()})`);
@@ -103,13 +108,34 @@ const assert = require('node:assert/strict');
     await wait(panel,`document.body.dataset.state==='ready'`);
     await evaluate(panel,`document.querySelector('[name=format][value=pdf]').click();document.querySelector('#exportButton').click();true`);
     await wait(context,`document.querySelector('.chat-archive-progress')?.dataset.state==='done'`);
-    assert.equal(await evaluate(context,`document.querySelector('.chat-archive-menu')===null`),true);await snap('done-status');
+    await command('browsingContext.activate',{context});
+    await wait(context,`document.querySelector('.chat-archive-menu')?.getBoundingClientRect().height>0 && !document.querySelector('.chat-archive-progress:not([hidden])')`);
+    assert.equal(await frameContext(), panel);
+    await wait(panel,`!document.querySelector('#exportButton').disabled && document.querySelector('#status').textContent.includes('Print page opened')`);
+    assert.equal(await evaluate(panel,`document.querySelector('[name=format][value=pdf]').checked && document.querySelector('[name=scope][value=selected]').checked`),true);
+    await snap('done-status');
+    // Choose a subfolder once before starting the next export from the restored menu.
+    await evaluate(panel,`document.querySelector('#subfolder').value='Chats/Work';true`);
+    await evaluate(panel,`document.querySelector('[name=format][value=html]').click();document.querySelector('#exportButton').click();true`);
+    await wait(panel,`!document.querySelector('#exportButton').disabled && !document.querySelector('#showExport').hidden && document.querySelector('#status').textContent.includes('File saved')`);
+    assert.equal(await frameContext(), panel);
+    assert.equal(await evaluate(context,`document.querySelector('.chat-archive-menu').getBoundingClientRect().height>0 && !document.querySelector('.chat-archive-progress:not([hidden])')`),true);
+    assert.equal(await evaluate(panel,`document.querySelector('#exportButton').getBoundingClientRect().bottom<=innerHeight && document.querySelector('[name=format][value=html]').checked`),true);
+    await snap('html-ready-again');
+    assert.equal(await evaluate(panel,`browser.runtime.sendMessage({type:'PANEL_SHOW_EXPORT'}).then(r=>r.ok)`),true);
+    assert.deepEqual(fs.readdirSync(path.join(downloads,'Chats','Work')), ['Reading-app-fixture.html']);
+    assert.equal(fs.readdirSync(downloads).filter(name=>name.endsWith('.html')).length,0);
+    const lastDownload = await evaluate(panel, 'info.exportStatus.downloadId');
+    await evaluate(panel,`document.querySelector('#subfolder').value='';document.querySelector('#exportButton').click();true`);
+    await wait(panel,`!document.querySelector('#exportButton').disabled && !document.querySelector('#showExport').hidden && info.exportStatus.downloadId!==${lastDownload} && document.querySelector('#status').textContent.includes('File saved')`);
+    assert.deepEqual(fs.readdirSync(downloads).filter(name=>name.endsWith('.html')),['Reading-app-fixture.html']);
+    await snap('downloads-ready');
     tree=await command('browsingContext.getTree',{});assert.ok(tree.contexts.some(t=>t.url.includes('/print/print.html')));
     await command('browsingContext.activate',{context});
     await command('browsingContext.setViewport',{context,viewport:{width:1280,height:800},devicePixelRatio:1});
     await wait(context,`document.querySelector('.chat-archive-dock').dataset.room==='false'`);
-    assert.equal(await evaluate(context,`getComputedStyle(document.querySelector('.chat-archive-progress')).display`),'none');await snap('narrow-collapsed');
-    const result={firefox:session.capabilities.browserVersion,menuWidth:after.dock.width,singleLauncher:true,fullWidthImageTurn:true,imageWithoutIds:true,dialogueIconsLoaded:true,pinnedExport:true,settingsScrollOnly:true,collapsedOptionGroups:true,shortViewportPinnedExport:true,unchangedChatGeometry:true,wideFormComposer:true,strictPageCsp:true,iframeOwnerBound:true,selectedPdf:true,autoCollapse:true,narrowCollapsed:true,localOnly:true};
+    assert.equal(await evaluate(context,`document.querySelector('.chat-archive-menu')===null`),true);await snap('narrow-collapsed');
+    const result={firefox:session.capabilities.browserVersion,menuWidth:after.dock.width,singleLauncher:true,fullWidthImageTurn:true,imageWithoutIds:true,dialogueIconsLoaded:true,pinnedExport:true,settingsScrollOnly:true,collapsedOptionGroups:true,shortViewportPinnedExport:true,unchangedChatGeometry:true,wideFormComposer:true,strictPageCsp:true,iframeOwnerBound:true,selectedPdf:true,menuRestored:true,repeatedHtml:true,defaultDownloads:true,subfolder:true,narrowCollapsed:true,localOnly:true};
     fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result));
   } finally { ws?.close();proc.kill();server.closeAllConnections();await new Promise(resolve=>server.close(resolve)); }
 })().catch(error=>{console.error(error);process.exitCode=1;});

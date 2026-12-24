@@ -65,8 +65,13 @@
     launcher.setAttribute('aria-expanded', String(opened));
     launcher.title = fits ? 'Open Dialogue Export' : 'Not enough free space. Open Dialogue Export from the Firefox toolbar.';
     if (frame) {
-      // Leave room for a result/selection block; expanded options scroll within the frame.
-      const extras = [...dock.children].filter(node => node !== frame && node !== launchers && node !== hint)
+      // Keep this frame alive so the filename, selection and options survive.
+      // While collecting, the progress view owns the space and Stop control.
+      const progress = dock.querySelector('.chat-archive-progress');
+      if (progress) progress.hidden = ['done', 'error'].includes(progress.dataset.state);
+      frame.hidden = !!progress && !progress.hidden;
+      if (frame.hidden) return;
+      const extras = [...dock.children].filter(node => !node.hidden && node !== frame && node !== launchers && node !== hint)
         .reduce((height, node) => height + node.getBoundingClientRect().height + 8, 0);
       const available = innerHeight - top - 22 - extras;
       if (available < 200) {

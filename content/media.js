@@ -4,12 +4,16 @@
   const maxDataLength = 12000000;
   let imageCache = new WeakMap();
   let decodedImages = new WeakMap();
+  let unavailable = new WeakMap();
+  let lastDiagnostic = null;
+  const imageKey = img => `${img.currentSrc || img.getAttribute('src') || img.getAttribute('srcset') || ''}:${img.naturalWidth}:${img.naturalHeight}`;
   let resources = null;
   const pendingImageReads = new Set();
   const limits = Object.freeze({ imageCharacters: 16 * 1024 * 1024, pixels: 24 * 1024 * 1024, assets: 128 });
   function resetResources(active = false) {
     for (const pending of pendingImageReads) pending.cancel();
-    imageCache = new WeakMap(); decodedImages = new WeakMap();
+    imageCache = new WeakMap(); decodedImages = new WeakMap(); unavailable = new WeakMap();
+    lastDiagnostic = null;
     resources = active ? { entries: new Map(), characters: 0, pixels: 0 } : null;
   }
   function reserve(owner, kind, index, pixels = 0, characters = 0) {
@@ -164,7 +168,7 @@
     return !excludedRoots.some(root => root.contains(element)) && !decorativeImage(element) && availableMedia(element);
   }
 
-  async function preparePreviewImages(images, entries, check) {
+  async function preparePreviewImages(images, entries, check, allowUnavailable) {
     for (const img of images) {
       const src = img.currentSrc || img.getAttribute('src') || '';
       let url;
@@ -212,7 +216,9 @@
           error.mediaDiagnostic.download = { code };
           const status = response?.diagnostic?.httpStatus;
           if (code === 'IMAGE_HTTP_ERROR' && Number.isInteger(status) && status >= 100 && status <= 599) error.mediaDiagnostic.download.httpStatus = status;
-          throw error;
+          if (!allowUnavailable) throw error;
+          if (!lastDiagnostic || code === 'IMAGE_PERMISSION_REQUIRED') lastDiagnostic = error.mediaDiagnostic;
+          unavailable.set(img, { key: imageKey(img), code }); continue;
         }
         const now = img.currentSrc || img.getAttribute('src') || '';
         if (`${now}:${img.naturalWidth}:${img.naturalHeight}` !== key || !img.isConnected) return false;
@@ -226,7 +232,7 @@
     return true;
   }
 
-  async function waitForImages(getRoots, { timeoutMs = 60000, onProgress = () => {} } = {}) {
+  async function waitForImages(getRoots, { timeoutMs = 60000, onProgress = () => {}, allowUnavailable = false } = {}) {
     const deadline = Date.now() + timeoutMs;
     const lazy = new Map();
     const pendingDecodes = new Set();
@@ -257,7 +263,8 @@
           // Offscreen lazy images within a mounted message otherwise never load
           // while we hold the scroll position. Restore their attribute afterwards.
           const existing = decodedImages.get(img);
-          const readyKey = `${img.currentSrc || img.getAttribute('src') || img.getAttribute('srcset') || ''}:${img.naturalWidth}:${img.naturalHeight}`;
+          const readyKey = imageKey(img);
+          if (allowUnavailable && unavailable.get(img)?.key === readyKey) { ready++; continue; }
           if (img.complete && img.naturalWidth > 0 && existing?.key === readyKey && existing.status === 'ready') { ready++; continue; }
           if (existing?.key === readyKey && existing.status === 'pending') { decoding.push(existing.promise); continue; }
           if (inFlight >= 2) continue;
@@ -266,6 +273,10 @@
           const src = img.currentSrc || img.getAttribute('src') || img.getAttribute('srcset') || '';
           if (!img.complete) continue;
           if (!img.naturalWidth || !img.naturalHeight) {
+            if (allowUnavailable && src) {
+              lastDiagnostic ||= imageError('Image unavailable', img, 'load').mediaDiagnostic;
+              unavailable.set(img, { key: readyKey, code: 'IMAGE_LOAD_FAILED' }); ready++; continue;
+            }
             if (src) throw imageError('An image failed to load in the conversation. Export was stopped to avoid missing images. Reload the image and retry.', img, 'load');
             continue;
           }
@@ -282,13 +293,24 @@
               () => { state.status = 'error'; pendingDecodes.delete(state); state.img = null; });
             decodedImages.set(img, state);
           }
+          if (allowUnavailable && state.status === 'error') {
+            lastDiagnostic ||= imageError('Image unavailable', img, 'decode').mediaDiagnostic;
+            unavailable.set(img, { key: readyKey, code: 'IMAGE_DECODE_FAILED' }); ready++; continue;
+          }
           if (state.status === 'error') throw imageError('An image could not be decoded. Export was stopped to avoid missing images. Reload the image and retry.', img, 'decode');
           if (state.status === 'ready') ready++;
           else decoding.push(state.promise);
         }
         const total = images.length + emptyTiles.length;
-        if (ready === total) {
-          if (await preparePreviewImages(images, entries, getRoots)) return;
+        if (ready === total || (allowUnavailable && Date.now() >= deadline)) {
+          if (ready < total) {
+            for (const img of images) if (decodedImages.get(img)?.status !== 'ready') {
+              lastDiagnostic ||= imageError('Image unavailable', img, 'timeout').mediaDiagnostic;
+              unavailable.set(img, { key: imageKey(img), code: 'IMAGE_TIMEOUT' });
+            }
+          }
+          const available = allowUnavailable ? images.filter(img => unavailable.get(img)?.key !== imageKey(img)) : images;
+          if (await preparePreviewImages(available, entries, getRoots, allowUnavailable)) return;
           continue;
         }
         if (Date.now() >= deadline) throw imageError('Images did not finish loading within 60 seconds. Export was stopped to avoid missing images. Wait for the images in the chat and retry.', images.find(img => decodedImages.get(img)?.status !== 'ready'), 'timeout');
@@ -306,12 +328,46 @@
 
   window.ChatArchiveMedia = {
     limits,
+    get lastDiagnostic() { return lastDiagnostic; },
     beginExport: () => resetResources(true),
     endExport: () => resetResources(false),
     resourceUsage: () => resources ? { assets: resources.entries.size, pixels: resources.pixels, imageCharacters: resources.characters } : { assets: 0, pixels: 0, imageCharacters: 0 },
     normalizeGalleries,
     waitForImages,
-    preserve(source, clone, { owner = 'unscoped', excludedRoots = [], includeImages = true } = {}) {
+    // Only already available local pixels can be used inside a snapshot.
+    snapshotSource(element) {
+      if (element.localName === 'svg') {
+        const result = svgImage(element);
+        return result.omitted ? '' : result.data;
+      }
+      if (element.localName === 'img') {
+        const cached = imageCache.get(element);
+        const src = element.currentSrc || element.getAttribute('src') || '';
+        if (cached?.key === imageKey(element) && cached.data && raster.test(cached.data)) return cached.data;
+        if (raster.test(src) && src.length <= maxDataLength) return src;
+      }
+      return capture(element);
+    },
+    reserveSnapshot(owner, index, pixels, characters) {
+      reserve(owner, 'snapshot', index, pixels, characters);
+    },
+    preserve(source, clone, { owner = 'unscoped', excludedRoots = [], includeImages = true, warn = null } = {}) {
+      const mark = (copy, code) => {
+        const notice = document.createElement('span');
+        notice.className = 'export-unavailable';
+        notice.textContent = code === 'ICON_UNSUPPORTED' ? '[Icon unavailable]' : '[Image unavailable]';
+        copy.closest('picture')?.querySelectorAll('source').forEach(el => el.remove());
+        copy.replaceWith(notice);
+        warn(code);
+      };
+      if (warn && includeImages) {
+        const tiles = clone.querySelectorAll('[data-web-image-tile]');
+        source.querySelectorAll('[data-web-image-tile]').forEach((tile, i) => {
+          if (!tile.querySelector('img,svg,canvas') && !tile.textContent.trim() && exportableMedia(tile, excludedRoots)) {
+            mark(tiles[i], 'IMAGE_NOT_LOADED');
+          }
+        });
+      }
       const originals = [...source.querySelectorAll('img,svg,canvas')];
       const copies = [...clone.querySelectorAll('img,svg,canvas')];
       const indexes = { img: 0, svg: 0, canvas: 0 };
@@ -320,14 +376,21 @@
         const copy = copies[index];
         if (!copy || !clone.contains(copy)) return;
         if (!exportableMedia(element, excludedRoots)) { copy.remove(); return; }
+        if (includeImages && warn && unavailable.get(element)?.key === imageKey(element)) {
+          mark(copy, unavailable.get(element).code); return;
+        }
         const svg = element.localName === 'svg';
         // Authored component icons convey status inside the answer. They are
         // text decoration, unlike toolbar SVGs or downloadable answer images.
         if (svg && element.getAttribute('data-d-component') === 'icon' &&
             !element.closest('button, [role="button"], [class~="group/activity-header"]')) {
-          if (element.querySelectorAll('*').length > 256 || element.outerHTML.length > 65536) throw new Error('This content icon exceeds the static rendering limit. No file was saved.');
-          const result = svgImage(element);
-          if (!result.data || result.omitted) throw new Error('This content icon contains unsupported visual elements. No file was saved.');
+          const oversized = element.querySelectorAll('*').length > 256 || element.outerHTML.length > 65536;
+          const result = oversized ? null : svgImage(element);
+          if (!result?.data || result.omitted) {
+            if (warn) { mark(copy, 'ICON_UNSUPPORTED'); return; }
+            throw new Error(oversized ? 'This content icon exceeds the static rendering limit. No file was saved.'
+              : 'This content icon contains unsupported visual elements. No file was saved.');
+          }
           const style = getComputedStyle(element), bounds = element.getBoundingClientRect();
           const dimension = (size, fallback) => size > 0 && size <= 128 ? size : fallback;
           const width = dimension(bounds.width || parseFloat(style.width), dimension(parseFloat(style.fontSize), 16));
@@ -383,7 +446,7 @@
       });
       // Attachment thumbnails are often buttons. Keep their captured media only.
       clone.querySelectorAll('button').forEach(button => {
-        const media = [...button.querySelectorAll('figure[data-export-media]')];
+        const media = [...button.querySelectorAll(warn ? 'figure[data-export-media], .export-unavailable' : 'figure[data-export-media]')];
         if (media.length) button.replaceWith(...media);
       });
       normalizeGalleries(clone);

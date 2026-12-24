@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.5.10 — 2026-12-24
+
+All 379 automated tests pass. All 47 runtime files match the signing build after allowing for JSON formatting in the manifest. No new permissions. See the [release notes](docs/RELEASE-v0.5.10.md) and [submission record](docs/AMO_SUBMISSION-v0.5.10.md).
+
+- Save unresolved ChatGPT components, gallery tiles and visual references as inline PNGs when the corresponding element can be verified on the page. Respect the AI image setting and keep exporting if the element is missing or changes.
+
+- Save TXT, Markdown, HTML and JSON to Firefox downloads or a subfolder chosen before export. Remember the relative path locally and wait for Firefox to confirm single files and numbered parts.
+- Repair missing text and images inside partly rendered cards from the same answer. Preserve usable galleries when a sibling has an unreadable binding. Use per-picture results and matching saved queries to resolve missing or ambiguous references.
+
+- Restore the in-page menu after export with the current settings and message selection. Make **Show in folder** available directly in that menu.
+- Match repeated image IDs within their own gallery and keep later pictures in place when a result is missing. Recognize more image and link elements inside ChatGPT cards.
+
+- Read `AsyncImageGroup` references and per-image search queries in saved ChatGPT HTML. Preserve reference order and retain resolved pictures alongside missing ones. Keep visible content inside unfamiliar card containers, support conditional alternatives and recover missing components from the same reply's Markdown when the surrounding content matches.
+
+- Render common card icons locally and keep text labels for unfamiliar icon names. Read unquoted layout attributes and preserve card content when an optional style is unsupported. Match image groups and explicit image references within the same ChatGPT answer.
+- Add **Show in folder** to the export menu for a file or the last saved HTML part. Use Firefox's download ID to locate it without exposing a local path. Update export status and notifications to account for custom download folders.
+
+- Keep ChatGPT HTML exports usable when a reference, attachment, static component or image cannot be saved. Mark affected messages, continue exporting later messages and show a bounded diagnostic. Retain conversation identity, branch, order, cancellation and resource checks.
+- Match repeated inline markers to separate saved records in ChatGPT HTML, accounting for literal code and Unicode offsets. Render supported captions and validated web links, omit empty separators in prose, and retain warnings for ambiguous records and unknown payloads.
+- Restore inline HTML references from saved web destinations, file names, entity labels, explicit alternative text or a verified loaded answer. Unresolved references report bounded structural details without exposing the original marker.
+- Number messages in ChatGPT HTML exports and link the warning summary to affected messages. Keep the same numbering across file parts.
+- Separate earlier ChatGPT response snapshots from HTML export warnings. Recover longer text from an exactly matched loaded answer when the saved plain text is preserved. Keep warnings for active, failed and unverified responses.
+- Skip stale empty `in_progress` entries in saved ChatGPT HTML after checking the matching page reply. Preserve generated images and activity within the original turn. Mark questions with no saved reply text and keep later message numbers and warning links aligned.
+- Keep the saved text and later turns when ChatGPT marks a response or activity as unfinished. Label a current response that is still marked as in progress as a snapshot in the HTML.
+- Download up to four images concurrently in direct ChatGPT HTML exports. Share repeated requests, preserve image order and cancel all pending downloads on Stop. Keep existing timeouts and retry counts.
+- Ignore ambiguous page elements when matching ChatGPT cards for HTML. Keep exact matches and use the saved content for an answer whose ID cannot be verified. Continue checking branch, author and order before and after image loading.
+- Handle saved navigation lists and role-based page markup. Enable direct HTML export for a saved conversation even before its messages appear on the page.
+- Cover partial card recovery, image failures across multiple parts, and saved conversations with no mounted messages. Check the HTML output with synthetic data in an isolated Firefox profile.
+
 ## 0.5.9 — 2026-11-27
 
 Runtime frozen at test 6. All 318 automated tests pass. All 46 runtime files in the Mozilla-signed XPI match the submission, allowing equivalent manifest formatting and five added signature files only. The submitted source reproduces the runtime ZIP byte for byte. See the [release notes](docs/RELEASE-v0.5.9.md) and [submission record](docs/AMO_SUBMISSION-v0.5.9.md).

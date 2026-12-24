@@ -2,6 +2,11 @@
   if (globalThis.ChatArchiveExtractor) return;
   const isGemini = location.hostname === 'gemini.google.com';
   const modernSelector = '[data-user-message-bubble], [data-chatgpt-selection-message-id]';
+  // Some turns expose only the conversation role or the search unit. Prefer
+  // the inner message bubble when both generations of markup are present.
+  const unitSelector = ['user', 'assistant'].flatMap(role => [
+    `[data-conversation-role="${role}"]`, `[data-chatgpt-search-unit-key$=":${role}"]`
+  ]).join(', ');
   const activityHeader = '[class~="group/activity-header"]';
   const turnSelector = '[data-turn-key], article[data-testid^="conversation-turn-"]';
   let imageMessages = new WeakSet();
@@ -94,7 +99,7 @@
     return true;
   }
 
-  function messageNodes() {
+  function messageNodes({ fromApi = false } = {}) {
     imageMessages = new WeakSet();
     if (isGemini) {
       const customElements = [...document.querySelectorAll('user-query, model-response')];
@@ -112,6 +117,14 @@
     // Keep DOM order and avoid counting nested old/new markers twice.
     const primary = [...document.querySelectorAll(selector)]
       .filter(node => !node.parentElement?.closest(selector) && activeMessage(node));
+    if (!isGemini) {
+      for (const unit of document.querySelectorAll(unitSelector)) {
+        if (!unit.closest('main, [role="main"], [data-thread-find-target="conversation"]') ||
+            unit.closest('nav, form, [data-chatgpt-composer]') || unit.parentElement?.closest(selector) ||
+            unit.querySelector(selector + ', ' + unitSelector) || !activeMessage(unit)) continue;
+        primary.push(unit);
+      }
+    }
     const nodes = primary.length ? primary : [...document.querySelectorAll('article[data-testid^="conversation-turn-"]')].filter(activeMessage);
     // Generated image replies use a keyed image unit instead of the ordinary
     // assistant selection marker. A turn can also contain the user's prompt:
@@ -125,6 +138,9 @@
       if (unit && (seen.has(unit) || nodes.some(node => unit.contains(node)))) continue;
       const key = unit?.getAttribute('data-chatgpt-search-message-ids')?.trim();
       if (!unit || !turn.contains(unit) || !key) {
+        // Unidentified tiles cannot be used as page replacements. The direct
+        // reader obtains generated images independently from the saved branch.
+        if (fromApi) continue;
         throw new Error('A generated image was detected, but its message identifier is unavailable. Please report this interface variant.');
       }
       if (nodes.some(node => node.closest('[data-chatgpt-search-message-ids]')?.getAttribute('data-chatgpt-search-message-ids')?.trim() === key)) {
@@ -148,6 +164,11 @@
     if (node.matches('[data-user-message-bubble]')) return 'user';
     if (node.matches('[data-chatgpt-selection-message-id]')) return 'assistant';
     if (imageMessages.has(node)) return 'assistant';
+    if (node.matches(unitSelector)) {
+      const role = node.getAttribute('data-conversation-role');
+      if (role === 'user' || role === 'assistant') return role;
+      return node.getAttribute('data-chatgpt-search-unit-key').endsWith(':user') ? 'user' : 'assistant';
+    }
     const label = (node.getAttribute('aria-label') || node.textContent.slice(0, 40)).toLowerCase();
     if (label.includes('you said') || label.includes('вы сказали')) return 'user';
     if (label.includes('chatgpt said') || label.includes('chatgpt сказал')) return 'assistant';
@@ -173,7 +194,7 @@
       return `gemini-${containerId}-${roleOf(node, index)}`;
     }
     if (imageMessages.has(node)) return `chatgpt-assistant-data-chatgpt-search-message-ids:${node.getAttribute('data-chatgpt-search-message-ids').trim()}`;
-    if (node.matches(modernSelector) && !node.hasAttribute('data-message-author-role')) {
+    if ((node.matches(modernSelector) || node.matches(unitSelector)) && !node.hasAttribute('data-message-author-role')) {
       const role = roleOf(node, index);
       const messageId = node.getAttribute('data-chatgpt-selection-message-id')?.trim();
       if (messageId) return `chatgpt-${role}-message:${messageId}`;
@@ -200,7 +221,7 @@
     for (let parent = node, depth = 0; parent && depth < 8; parent = parent.parentElement, depth++) {
       const value = parent.getAttribute('data-chatgpt-search-message-ids')?.trim();
       if (value) {
-        if (!value.startsWith('[')) return { id: value };
+        if (!value.startsWith('[')) return /\s/.test(value) ? { id: null, ambiguous: true } : { id: value };
         try {
           const parsed = JSON.parse(value);
           return Array.isArray(parsed) && parsed.length === 1 && typeof parsed[0] === 'string' && parsed[0].trim()
@@ -376,14 +397,14 @@
     }
   }
 
-  function cleanClone(node, includeLinks, includeMedia = true, mediaOwner, preserveLayout = false) {
+  function cleanClone(node, includeLinks, includeMedia = true, mediaOwner, preserveLayout = false, warn = null) {
     const source = contentRoot(node);
     if (source.textContent.length > maxPayloadCharacters) throw new Error('This export exceeds the text memory limit. Export fewer selected messages. No partial file was saved.');
     const clone = source.cloneNode(true);
     const sourceElements = [...source.querySelectorAll('*')];
     const cloneElements = [...clone.querySelectorAll('*')];
     if (preserveLayout) preserveCardLayouts([source, ...sourceElements], [clone, ...cloneElements]);
-    window.ChatArchiveMedia?.preserve(source, clone, { owner: mediaOwner, excludedRoots: mediaExclusions(source), includeImages: includeMedia });
+    window.ChatArchiveMedia?.preserve(source, clone, { owner: mediaOwner, excludedRoots: mediaExclusions(source), includeImages: includeMedia, warn });
     clone.querySelectorAll('[data-export-hidden]').forEach(element => element.remove());
     // ChatGPT table edge overlays have inline measured dimensions, but their
     // absolute positioning lives in a site stylesheet. Without that stylesheet
@@ -534,7 +555,7 @@
     maxPayloadCharacters,
     metadata() { return { title: title(), provider: provider(), url: location.href, exportedAt: new Date().toISOString() }; },
     snapshot({ includeLinks = true, includeTimestamps = false, includeActivity = false, selectedOnly = false, outputFormat = null, includeUserImages = true, includeAssistantImages = true, includeSourceIds = false, sourceMessageIds = null } = {}) {
-      const nodes = messageNodes();
+      const nodes = messageNodes({ fromApi: outputFormat === 'html' && !!sourceMessageIds });
       const activities = !isGemini && includeActivity ? activitiesByMessage(nodes, includeLinks) : new Map();
       const identifiers = new Set();
       let characters = 0;
@@ -548,7 +569,9 @@
         if (selectedOnly && node.dataset.chatArchiveSelected !== 'true') return null;
         const messageRole = roleOf(node, index);
         const keepImages = !['html', 'pdf'].includes(outputFormat) || (messageRole === 'user' ? includeUserImages : includeAssistantImages);
-        const clone = cleanClone(node, includeLinks, keepImages, id, ['html', 'pdf'].includes(outputFormat));
+        const issues = {};
+        const warn = outputFormat === 'html' && !isGemini ? code => { issues[code] = (issues[code] || 0) + 1; } : null;
+        const clone = cleanClone(node, includeLinks, keepImages, id, ['html', 'pdf'].includes(outputFormat), warn);
         // Activity is serialized separately and never counted twice in the answer.
         if (!isGemini) activityRoots(clone, true).forEach(root => root.remove());
         const item = {
@@ -560,6 +583,7 @@
         };
         if (!outputFormat || ['md', 'json'].includes(outputFormat)) item.markdown = textWithLinks(clone, true);
         if (!outputFormat || ['html', 'pdf', 'json'].includes(outputFormat)) item.html = clone.innerHTML.trim();
+        if (Object.keys(issues).length) item.htmlWarnings = issues;
         if (includeSourceIds) item.sourceMessageId = sourceIdOf(node);
         if (includeTimestamps) {
           item.messageId = window.ChatArchiveMessageTimestamps.messageId(node);

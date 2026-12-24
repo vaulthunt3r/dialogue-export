@@ -58,7 +58,8 @@
       await window.ChatArchiveMedia?.waitForImages(() => {
         assertConversation();
         const extractor = window.ChatArchiveExtractor;
-        return extractor.nodes().map((node, index) => ({ node, index, role: extractor.roleOf(node, index) }))
+        return extractor.nodes({ fromApi: options.outputFormat === 'html' && !!options.sourceMessageIds })
+          .map((node, index) => ({ node, index, role: extractor.roleOf(node, index) }))
           .filter(({ node }) => !options.sourceMessageIds || options.sourceMessageIds.includes(extractor.sourceIdOf(node)))
           .filter(({ node }) => !options.selectedOnly || node.dataset.chatArchiveSelected === 'true')
           .filter(({ role }) => (role === 'user' ? options.includeUserImages : options.includeAssistantImages) !== false)
@@ -66,7 +67,8 @@
             const root = extractor.contentRoot(node);
             return { node: root, owner: extractor.idOf(node, index), excludedRoots: extractor.mediaExclusions(root) };
           });
-      }, { onProgress: options.onImageProgress });
+      }, { onProgress: options.onImageProgress,
+        allowUnavailable: options.outputFormat === 'html' && location.hostname === 'chatgpt.com' });
     }
     assertConversation();
     return Date.now() - started;
@@ -280,6 +282,12 @@
       const update = (...args) => { progress = args; onProgress(...args); };
       const result = await collectCurrent({ ...options, onImageProgress: (ready, total) =>
         onProgress(progress[0], `Waiting for images: ${ready}/${total}`, progress[2], progress[3]) }, update);
+      if (options.outputFormat === 'html' && !result.collectionMethod && window.ChatArchiveApiMedia?.recordWarnings) {
+        result.messages.forEach((message, index) => window.ChatArchiveApiMedia.recordWarnings(result, message, index));
+      }
+      if (result.htmlWarnings && window.ChatArchiveMedia?.lastDiagnostic) {
+        result.mediaDiagnostic ||= window.ChatArchiveMedia.lastDiagnostic;
+      }
       try { assertConversation(); }
       catch (error) { if (error.exportStopped) error.partialData = result; throw error; }
       return result;
@@ -296,7 +304,7 @@
         (expected, needed, report) => collectRenderedMessages(expected, needed, options, report));
       if (result.data) {
         if (exportStatus) exportStatus.collectionNotice = result.data.collectionMethod === 'chatgpt-api-rendered'
-          ? 'Direct export · loaded card layout preserved · no scrolling'
+          ? 'Direct export · matched page content included · no scrolling'
           : `Direct ${options.outputFormat.toUpperCase()} export · no scrolling${result.data.componentMessages ? ' · cards rendered from saved data' : ''}${result.data.embeddedImages ? ` · ${result.data.embeddedImages} images embedded` : ''}${result.data.unavailableCitations ? ' · some source links unavailable' : ''}`;
         return result.data;
       }
@@ -344,14 +352,22 @@
 
   async function collectRenderedMessages(expected, needed, options, report = () => {}) {
     const extractor = window.ChatArchiveExtractor;
+    const recoverHtml = options.outputFormat === 'html';
+    const visualRoots = new Map();
     const positions = new Map(expected.map((message, index) => [message.id, { ...message, index }]));
     const matches = phase => {
       let previous = -1, code = null, unidentified = 0, ambiguous = 0;
       const present = new Set();
-      const nodes = extractor.nodes();
+      const nodes = extractor.nodes({ fromApi: recoverHtml });
       for (const [index, node] of nodes.entries()) {
         const identity = extractor.sourceIdentityOf?.(node) || { id: extractor.sourceIdOf(node) };
-        if (identity.ambiguous) { ambiguous++; code ||= 'RENDERED_ID_AMBIGUOUS'; continue; }
+        if (identity.ambiguous) {
+          // A multi-message wrapper is never a source for a card. HTML can
+          // still use exact siblings and keep the saved version of missing ones.
+          ambiguous++;
+          if (!recoverHtml) code ||= 'RENDERED_ID_AMBIGUOUS';
+          continue;
+        }
         // The API supplies ordinary text. An unrelated bubble without a source
         // ID cannot invalidate an exactly identified card, and is never copied.
         if (!identity.id) { unidentified++; continue; }
@@ -360,8 +376,18 @@
         if (message.index <= previous) code ||= 'RENDERED_ORDER_MISMATCH';
         if (extractor.roleOf(node, index) !== message.role) code ||= 'RENDERED_ROLE_MISMATCH';
         previous = message.index; present.add(identity.id);
+        if (phase === 'after-images' && recoverHtml && options.includeAssistantImages !== false &&
+            message.role === 'assistant' && needed.includes(identity.id) && window.ChatArchiveVisual) {
+          visualRoots.set(identity.id, node);
+        }
       }
       const missing = needed.filter(id => !present.has(id));
+      if (missing.length && !code && recoverHtml) {
+        // Keep the marked API version of unmounted answers. Other cards can
+        // still be recovered, subject to the same identity and order checks.
+        needed = needed.filter(id => present.has(id));
+        return needed.length > 0;
+      }
       if (missing.length) code ||= 'RENDERED_MESSAGE_NOT_LOADED';
       if (!code) return true;
       report({ version: 1, reason: 'rendered-message-match-failed', code, phase,
@@ -372,16 +398,33 @@
     };
     if (!matches('before-images')) return null;
     const selection = { ...options, sourceMessageIds: needed, includeSourceIds: true };
+    // HTML already has the saved activity. Only read the matched answer bodies.
+    if (recoverHtml) selection.includeActivity = false;
     await prepareImages(selection);
     assertConversation();
     if (!matches('after-images')) return null;
-    const messages = extractor.snapshot(selection);
-    if (!matchesPageMessages(messages, needed.map(id => positions.get(id)))) {
+    const messages = extractor.snapshot({ ...selection, sourceMessageIds: needed });
+    if (recoverHtml && messages.length < needed.length) {
+      // snapshot omits empty bubbles. Verify the remaining IDs, roles and
+      // order against the branch so other exact matches can still be used.
+      const captured = new Set(messages.map(message => message.sourceMessageId));
+      needed = needed.filter(id => captured.has(id));
+    }
+    if (!(recoverHtml && !messages.length && visualRoots.size) &&
+        !matchesPageMessages(messages, needed.map(id => positions.get(id)))) {
       report({ version: 1, reason: 'rendered-message-match-failed', code: 'RENDERED_CONTENT_MISMATCH', phase: 'snapshot',
         expectedMessages: expected.length, requiredRenderedMessages: needed.length, collectedRenderedMessages: messages.length });
       return null;
     }
-    return new Map(messages.map(message => [message.sourceMessageId, { html: message.html }]));
+    const result = new Map(messages.map(message => [message.sourceMessageId, { html: message.html, htmlWarnings: message.htmlWarnings }]));
+    // The sanitised text snapshot can be empty for a purely graphical widget.
+    // Keep this callback local to the verified page read, never in the export.
+    for (const [id, root] of visualRoots) {
+      const entry = result.get(id) || {};
+      entry.snapshots = (item, check) => window.ChatArchiveVisual.snapshots(root, item, check);
+      result.set(id, entry);
+    }
+    return result;
   }
 
   function cachedPageResult(options) {
@@ -542,12 +585,13 @@
       if (window.ChatArchivePanel) window.ChatArchivePanel.attach(view); else document.body.append(view);
     }
     view.dataset.state = state;
+    if (state !== 'done') view.hidden = false;
     view.querySelector('.chat-archive-progress-more summary').textContent = `[+] ${processed} messages`;
     if (state === 'error' || state === 'decision') view.querySelector('.chat-archive-progress-more').open = true;
     window.ChatArchivePanel?.status(state);
     if (exportStatus) exportStatus.cancellable = state === 'running' && percent < 98 && !cancelRequested;
     setText(view.querySelector('.chat-archive-progress-title'), label);
-    const detail = state === 'decision' ? exportStatus.stopDetail : state === 'error' ? 'Open Dialogue Export to try again.' : `${processed} messages collected${state === 'running' ? ' · keep this tab open' : exportStatus?.format === 'pdf' ? ' · save from the print page' : ' · check the save dialog or Downloads'}${state === 'done' && exportStatus?.timestampNotice ? ` · ${exportStatus.timestampNotice}` : ''}`;
+    const detail = state === 'decision' ? exportStatus.stopDetail : state === 'error' ? 'Open Dialogue Export to try again.' : `${processed} messages collected${state === 'running' ? ' · keep this tab open' : exportStatus?.format === 'pdf' ? ' · save from the print page' : ' · see the Firefox downloads list'}${state === 'done' && exportStatus?.timestampNotice ? ` · ${exportStatus.timestampNotice}` : ''}`;
     setText(view.querySelector('.chat-archive-progress-detail'), `${detail}${exportStatus?.collectionNotice ? ` · ${exportStatus.collectionNotice}` : ''}`);
     const dismiss = view.querySelector('.chat-archive-dismiss');
     dismiss.hidden = state === 'decision';
@@ -567,7 +611,7 @@
       view.append(actions);
     }
     view.querySelector('.chat-archive-image-access')?.remove();
-    if (['error', 'decision'].includes(state) && exportStatus?.mediaDiagnostic?.download?.code === 'IMAGE_PERMISSION_REQUIRED') {
+    if (state !== 'running' && exportStatus?.mediaDiagnostic?.download?.code === 'IMAGE_PERMISSION_REQUIRED') {
       const allow = document.createElement('button'); allow.type = 'button'; allow.className = 'chat-archive-image-access';
       allow.textContent = '[ Allow image access ]';
       allow.addEventListener('click', async () => {
@@ -582,7 +626,7 @@
       view.append(allow);
     }
     view.querySelector('.chat-archive-image-diagnostic')?.remove();
-    if ((['error', 'decision'].includes(state) || exportStatus?.partial) && exportStatus?.mediaDiagnostic) {
+    if ((['error', 'decision'].includes(state) || exportStatus?.partial || exportStatus?.warnings) && exportStatus?.mediaDiagnostic) {
       const details = document.createElement('details'); details.className = 'chat-archive-image-diagnostic';
       const summary = document.createElement('summary'); summary.textContent = 'Image diagnostic (no conversation text or URLs)';
       const pre = document.createElement('pre'); pre.textContent = JSON.stringify(exportStatus.mediaDiagnostic, null, 2);
@@ -664,7 +708,7 @@
       const action = await decision;
       checkParts(true);
       if (action !== 'save') {
-        Object.assign(exportStatus, { state: 'error', label: savedParts ? `Export discarded. ${savedParts} saved file(s) remain in Downloads.` : 'Export discarded. No files were saved.', finishedAt: Date.now() });
+        Object.assign(exportStatus, { state: 'error', label: savedParts ? `Export discarded. ${savedParts} file(s) already saved. See the Firefox downloads list.` : 'Export discarded. No files were saved.', finishedAt: Date.now() });
         progressView(100, exportStatus.label, 'error', count);
         browser.runtime.sendMessage({ type: 'EXPORT_FAILED', notify: false }).catch(() => {});
         return false;
@@ -720,8 +764,9 @@
           for (let index = 1; index <= data.multipart.parts; index++) {
             if (cancelRequested && !await chooseStopped(data)) return;
             checkParts();
-            update(97, `Saving part ${index} of ${data.multipart.parts} to Downloads`, count);
-            await sendParts({ type: 'EXPORT_PARTS_SAVE', id: partSession, index });
+            update(97, `Saving part ${index} of ${data.multipart.parts}`, count);
+            const result = await sendParts({ type: 'EXPORT_PARTS_SAVE', id: partSession, index });
+            if (Number.isSafeInteger(result.downloadId)) exportStatus.downloadId = result.downloadId;
             savedParts++;
           }
         }
@@ -732,16 +777,24 @@
         update(98, 'Preparing file', count);
         const result = await browser.runtime.sendMessage({ type: 'EXPORT_READY', job, data });
         if (!result?.ok) throw new Error(result?.error || 'Firefox could not receive the file.');
+        if (Number.isSafeInteger(result.downloadId)) exportStatus.downloadId = result.downloadId;
       }
-      const label = (data.partialExport ? 'Partial export · ' : '') + (data.multipart ? job.format === 'pdf' ? `Print page opened · ${data.multipart.parts} parts` : `${savedParts} HTML parts saved to Downloads`
-        : job.format === 'pdf' ? 'Print page opened' : 'File sent to Firefox');
+      if (data.htmlWarnings) {
+        exportStatus.warnings = data.htmlWarnings.total;
+        exportStatus.sourceDiagnostic = data.htmlWarnings;
+        if (data.mediaDiagnostic) exportStatus.mediaDiagnostic = data.mediaDiagnostic;
+      }
+      const warning = exportStatus.warnings ? ` · ${exportStatus.warnings} warning${exportStatus.warnings === 1 ? '' : 's'} · see marked messages` : '';
+      const snapshots = data.responseNotes ? ` · ${data.responseNotes} earlier response${data.responseNotes === 1 ? '' : 's'} may be incomplete` : '';
+      const label = (data.partialExport ? 'Partial export · ' : '') + (data.multipart ? job.format === 'pdf' ? `Print page opened · ${data.multipart.parts} parts` : `${savedParts} HTML parts saved`
+        : job.format === 'pdf' ? 'Print page opened' : 'File saved') + snapshots + warning;
       Object.assign(exportStatus, { state: 'done', label, finishedAt: Date.now(), partial: !!data.partialExport });
       progressView(100, exportStatus.label, 'done', count);
       browser.runtime.sendMessage({ type: 'EXPORT_COMPLETE', format: job.format, parts: data.multipart?.parts || 1,
-        notify: job.options.notifyOnCompletion === true, ...(data.partialExport ? { partial: true } : {}) }).catch(() => {});
+        notify: job.options.notifyOnCompletion === true, ...(warning ? { warnings: true } : {}), ...(data.partialExport ? { partial: true } : {}) }).catch(() => {});
     } catch (error) {
       if (pageInterrupted) return;
-      const prefix = savingParts ? `Export incomplete. ${savedParts} part(s) confirmed saved; numbered files may remain in Downloads. ` : '';
+      const prefix = savingParts ? `Export incomplete. ${savedParts} part(s) confirmed saved. Check the Firefox downloads list. ` : '';
       Object.assign(exportStatus, { state: 'error', label: prefix + (error?.message || String(error)), mediaDiagnostic: error?.mediaDiagnostic || null, finishedAt: Date.now() });
       progressView(100, exportStatus.label, 'error', exportStatus.processed);
       browser.runtime.sendMessage({ type: 'EXPORT_FAILED', notify: job.options.notifyOnCompletion === true }).catch(() => {});
@@ -755,8 +808,8 @@
     }
   }
 
-  function selectionCount() {
-    return window.ChatArchiveExtractor.nodes().filter(node => node.dataset.chatArchiveSelected === 'true').length;
+  function selectionCount(nodes = window.ChatArchiveExtractor.nodes()) {
+    return nodes.filter(node => node.dataset.chatArchiveSelected === 'true').length;
   }
   function updatePicker(node, button) {
     const selected = node.dataset.chatArchiveSelected === 'true';
@@ -870,9 +923,11 @@
     }
     if (request.type === 'RESOLVE_STOP') return Promise.resolve({ ok: resolveStop(request.action) });
     if (request.type === 'PING') {
-      const nodes = window.ChatArchiveExtractor.nodes();
+      const savedChat = !!window.ChatArchiveApi?.conversationId?.(location.href);
+      const nodes = window.ChatArchiveExtractor.nodes({ fromApi: savedChat });
       const metadata = window.ChatArchiveExtractor.metadata();
-      return Promise.resolve({ ok: true, title: metadata.title, count: nodes.length, selected: selectionCount(), picking,
+      return Promise.resolve({ ok: true, title: metadata.title, count: nodes.length, selected: selectionCount(nodes), picking,
+        savedChat,
         provider: metadata.provider, theme: pageTheme(), activeExport, exportStatus: exportStatus ? { ...exportStatus } : null });
     }
     if (request.type === 'SET_PICKING' || request.type === 'CLEAR_SELECTION') {

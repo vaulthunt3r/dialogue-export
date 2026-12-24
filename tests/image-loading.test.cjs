@@ -168,7 +168,7 @@ test('HTML collection holds its scroll window for a slow image and captures it b
   } finally { f.close(); }
 });
 
-test('an HTML image timeout reports export failure without sending a partial file', async () => {
+test('an HTML image timeout preserves the selected message with a warning', async () => {
   const f = fixture();
   try {
     const w = f.w, img = w.document.querySelector('img'); state(img);
@@ -179,10 +179,11 @@ test('an HTML image timeout reports export failure without sending a partial fil
     for (const file of ['content/extract.js', 'content/content.js']) w.eval(read(file));
     await listener({ type: 'BEGIN_EXPORT', job: { format: 'html', filename: 'test.html', options: { selectedOnly: true } } });
     await f.clock.tickAsync(61000);
-    assert.equal(sent.some(x => x.type === 'EXPORT_READY'), false);
-    assert.equal(sent.some(x => x.type === 'EXPORT_FAILED'), true);
-    const status = (await listener({ type: 'PING' })).exportStatus;
-    assert.equal(status.state, 'error'); assert.match(status.label, /Images did not finish loading/);
+    const exported = sent.find(x => x.type === 'EXPORT_READY');
+    assert.equal(exported.data.messages[0].htmlWarnings.IMAGE_TIMEOUT, 1);
+    assert.match(exported.data.messages[0].html, /Image unavailable/);
+    assert.equal(sent.some(x => x.type === 'EXPORT_FAILED'), false);
+    assert.equal((await listener({ type: 'PING' })).exportStatus.state, 'done');
     assert.equal(img.getAttribute('loading'), 'lazy');
   } finally { f.close(); }
 });

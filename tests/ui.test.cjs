@@ -25,6 +25,7 @@ async function popup(config={}) {
     runtime:{getURL:file=>`moz-extension://fixture/${file}`,getManifest:()=>({version:'0.5.1'}),sendMessage:async req=>{
       if(req.type==='PANEL_CONTEXT'){model.contexts++;return {ok:true,tabId:42,notifications:true};}
       if(req.type==='PANEL_SEND')return w.browser.tabs.sendMessage(42,req.message);
+      if(req.type==='PANEL_SHOW_EXPORT')return {ok:await config.showExport(model.info.exportStatus.downloadId)};
       return {ok:true};
     }},
     permissions:config.permissions || {contains:async()=>false,request:async()=>false},
@@ -140,6 +141,35 @@ test('a missing receiver is restored once through the background before reconnec
     await p.clock.tickAsync(2100);assert.equal(restores,1);
   }finally{p.close();}
 });
+test('choose a relative download folder once before export, reject absolute paths and leave PDF alone', async () => {
+  for (const panel of [true, false]) {
+    const p = await popup({ panel, saved: { subfolder: 'Work/Notes', format: 'html' } });
+    try {
+      await p.clock.tickAsync(10);
+      const input = p.$('subfolder');
+      const set = value => { input.value = value; input.dispatchEvent(new p.w.Event('input')); };
+      assert.equal(input.value, 'Work/Notes');
+      for (const value of ['../secret','C:\\Windows','//host','./','CON','bad?/a','notes//work','a/.hidden','\\root']) {
+        set(value);
+        assert.equal(p.$('exportButton').disabled, true, value);
+        assert.equal(p.$('folderHint').hidden, false);
+      }
+      p.radio('format','pdf');
+      assert.equal(p.$('destination').hidden, true);
+      assert.equal(p.$('exportButton').disabled, false);
+      assert.doesNotMatch(p.$('filenamePreview').title, /\//);
+      p.radio('format','html');
+      set('');
+      assert.doesNotMatch(p.$('filenamePreview').title, /\//);
+      set('Чаты\\Работа');
+      p.$('exportButton').click();
+      await p.clock.tickAsync(15);
+      assert.equal(p.model.saved.subfolder, 'Чаты/Работа');
+      assert.match(p.model.calls.find(c => c.type === 'BEGIN_EXPORT').job.filename, /^Чаты\/Работа\/[^/]+\.html$/);
+    } finally { p.close(); }
+  }
+});
+
 test('Selected enables only with messages; All ends picking and hides selection tools',async()=>{
   const p=await popup();await p.clock.tickAsync(10);p.radio('scope','selected');await p.clock.tickAsync(10);
   assert.equal(p.$('selectionTools').hidden,false);assert.equal(p.$('exportButton').disabled,true);
@@ -165,12 +195,34 @@ test('reopened popup restores live progress, elapsed time and finished state',as
   const p=await popup({info:{activeExport:true,theme:'dark',exportStatus:{state:'running',label:'Loading earlier messages',processed:32,format:'md',startedAt:-45000}}});await p.clock.tickAsync(10);
   assert.equal(p.$('activity').hidden,false);assert.equal(p.$('controls').disabled,true);assert.match(p.$('activityDetail').textContent,/32 messages collected/);
   assert.equal(p.w.document.body.dataset.theme,'dark');assert.equal(p.$('elapsed').textContent,'0:45');
-  p.model.info.activeExport=false;Object.assign(p.model.info.exportStatus,{state:'done',label:'File sent to Firefox',finishedAt:0});p.model.info.theme='light';
+  p.model.info.activeExport=false;Object.assign(p.model.info.exportStatus,{state:'done',label:'File saved',finishedAt:0});p.model.info.theme='light';
   await p.clock.tickAsync(1050);assert.equal(p.$('exportButton').disabled,false);assert.equal(p.w.document.body.dataset.theme,'light');p.close();
 });
 test('connection loss disables further exports until reconnect',async()=>{
   const p=await popup();await p.clock.tickAsync(10);p.model.fail=true;await p.clock.tickAsync(1050);
   assert.equal(p.$('retry').hidden,false);assert.equal(p.$('exportButton').disabled,true);p.close();
+});
+
+test('popup and page menu reveal only the last export on click without assuming a folder', async () => {
+  for (const panel of [true, false]) {
+    const job = { state: 'done', label: '2 HTML parts saved', startedAt: -12000, finishedAt: -10000, format: 'html', downloadId: 73 };
+    const revealed = [], showExport = async id => { revealed.push(id); return true; };
+    const p = await popup({ panel, info: { savedChat: true, exportStatus: job }, showExport });
+    try {
+      if (!panel) p.w.browser.downloads = { show: showExport };
+      await p.clock.tickAsync(10);
+      assert.equal(p.$('showExport').hidden, false);
+      assert.equal(revealed.length, 0);
+      assert.doesNotMatch(p.$('activityDetail').textContent, /to Downloads|in Downloads/);
+      p.$('showExport').click(); await p.clock.tickAsync(0);
+      assert.deepEqual(revealed, [73]);
+      p.model.info.exportStatus = { ...job, downloadId: undefined, format: 'pdf' };
+      await p.clock.tickAsync(1050);
+      assert.equal(p.$('showExport').hidden, true);
+      p.$('showExport').click(); await p.clock.tickAsync(0);
+      assert.deepEqual(revealed, [73]);
+    } finally { p.close(); }
+  }
 });
 
 test('reopened popup and page menu retain error diagnostics after the transient notice expires',async()=>{
@@ -190,15 +242,42 @@ test('reopened popup and page menu retain error diagnostics after the transient 
   }
 });
 
-test('embedded menu binds to its owner, keeps settings and collapses only after accepted export',async()=>{
+test('embedded menu stays attached and can export again with the same settings',async()=>{
   const p=await popup({panel:true,saved:{format:'html',includeUserImages:false,notifyOnCompletion:true}});
   try {
     await p.clock.tickAsync(10);assert.equal(p.model.queries,0);assert.equal(p.model.contexts,1);
     assert.equal(p.$('collapsePanel').hidden,false);assert.equal(p.$('notifyOnCompletion').checked,true);
     p.$('exportButton').click();await p.clock.tickAsync(10);
     const sent=p.model.calls.find(r=>r.type==='BEGIN_EXPORT');assert.equal(sent.job.format,'html');assert.equal(sent.job.options.includeUserImages,false);
-    assert.ok(p.model.calls.some(r=>r.type==='PANEL_COLLAPSE'));assert.equal(p.model.closed,false);
+    assert.equal(p.model.calls.some(r=>r.type==='PANEL_COLLAPSE'),false);
+    assert.equal(p.$('exportButton').disabled,true);
+    p.model.info.activeExport=false;
+    p.model.info.exportStatus={state:'done',processed:8,format:'html',startedAt:0,finishedAt:10,label:'File saved'};
+    await p.clock.tickAsync(1050);
+    assert.equal(p.$('exportButton').disabled,false);
+    assert.match(p.$('status').textContent,/File saved/);
+    p.$('exportButton').click();await p.clock.tickAsync(10);
+    const jobs=p.model.calls.filter(r=>r.type==='BEGIN_EXPORT');
+    assert.equal(jobs.length,2);assert.deepEqual(jobs[1].job,jobs[0].job);
+    assert.equal(p.model.closed,false);
   } finally {p.close();}
+});
+
+test('a saved chat with no mounted messages can start HTML without enabling page selection', async () => {
+  const p = await popup({ info: { count: 0, savedChat: true }, saved: { format: 'md', scope: 'selected' } });
+  try {
+    await p.clock.tickAsync(10);
+    assert.equal(p.$('exportButton').disabled, true);
+    p.radio('format', 'html'); await p.clock.tickAsync(5);
+    assert.equal(p.$('exportButton').disabled, true);
+    p.radio('scope', 'all'); await p.clock.tickAsync(5);
+    assert.equal(p.$('exportButton').disabled, false);
+    p.radio('format', 'pdf'); await p.clock.tickAsync(5);
+    assert.equal(p.$('exportButton').disabled, true);
+    p.radio('format', 'html'); p.$('exportButton').click(); await p.clock.tickAsync(10);
+    const request = p.model.calls.find(r => r.type === 'BEGIN_EXPORT');
+    assert.equal(request.job.format, 'html'); assert.equal(request.job.options.selectedOnly, false);
+  } finally { p.close(); }
 });
 
 test('an empty ChatGPT tab still offers the archive without enabling single-chat export',async()=>{
@@ -474,7 +553,7 @@ test('content locks duplicate exports and selection changes, then reports succes
   const ping=await c.send({type:'PING'});assert.equal(ping.activeExport,true);assert.equal(ping.exportStatus.processed,1);
   const data=c.sent.find(r=>r.type==='EXPORT_READY').data;assert.equal(data.messages.length,1);assert.match(data.messages[0].markdown,/\[reference\]\(https:\/\/example.com\/read\)/);
   finish({ok:true});await c.clock.tickAsync(10);assert.equal((await c.send({type:'PING'})).activeExport,false);assert.equal((await c.send({type:'PING'})).exportStatus.state,'done');
-  assert.match(c.w.document.querySelector('.chat-archive-progress').textContent,/File sent to Firefox/);c.close();
+  assert.match(c.w.document.querySelector('.chat-archive-progress').textContent,/File saved/);c.close();
 });
 test('failed file handoff leaves a readable error that can be dismissed',async()=>{
   const c=content();c.nodes()[0].dataset.chatArchiveSelected='true';c.result({ok:false,error:'The save dialog was cancelled.'});
@@ -493,7 +572,7 @@ test('successful export disappears after five seconds and notifies only once',as
     const status = (await c.send({type:'PING'})).exportStatus;
     await c.clock.tickAsync(status.finishedAt + 4999 - c.w.Date.now());
     assert.equal((await c.send({type:'PING'})).exportStatus.state,'done');
-    assert.match(c.w.document.querySelector('.chat-archive-progress').textContent,/File sent to Firefox/);
+    assert.match(c.w.document.querySelector('.chat-archive-progress').textContent,/File saved/);
     assert.deepEqual(copy(c.sent.filter(r=>r.type==='EXPORT_COMPLETE')),[{type:'EXPORT_COMPLETE',format:'md',parts:1,notify:true}]);
     await c.clock.tickAsync(1);
     assert.equal(c.w.document.querySelector('.chat-archive-progress'),null);
@@ -551,8 +630,11 @@ test('multipart completion sends one final notification only after every HTML pa
         for(let order=0;order<3;order++)await onPart({...data,messages:[{id:`m${order}`,order,role:'user',html:'<p>Test</p>'}]});
         return {data:{...data,messages:[],multipart:{parts:3,messages:3}}};
       }};
-      c.result(req=>req.type==='EXPORT_PARTS_START'?{ok:true,id:'fixture'}:{ok:true});
+      c.result(req=>req.type==='EXPORT_PARTS_START'?{ok:true,id:'fixture'}:req.type==='EXPORT_PARTS_SAVE'?{ok:true,downloadId:50+req.index}:{ok:true});
       await c.send({type:'BEGIN_EXPORT',job:{format,filename:`test.${format}`,options:{notifyOnCompletion:true}}});await c.clock.tickAsync(1000);
+      const status=(await c.send({type:'PING'})).exportStatus;
+      assert.equal(status.downloadId,format==='html'?53:undefined);
+      assert.doesNotMatch(status.label,/to Downloads/);
       const completed=c.sent.filter(r=>r.type==='EXPORT_COMPLETE');
       assert.deepEqual(copy(completed),[{type:'EXPORT_COMPLETE',format,parts:3,notify:true}]);
       const handoffs=c.sent.filter(r=>r.type===(format==='html'?'EXPORT_PARTS_SAVE':'EXPORT_PARTS_PRINT'));
@@ -657,7 +739,7 @@ test('page fallback applies image choices before decoding/capture and preserves 
 });
 
 test('a rejected new export is not hidden by an older completed export',async()=>{
-  const p=await popup({info:{exportStatus:{state:'done',label:'File sent to Firefox',startedAt:-5000,finishedAt:-1000,format:'md'}},handle:req=>req.type==='BEGIN_EXPORT'?{ok:false,error:'Please wait for the page to finish loading.'}:undefined});
+  const p=await popup({info:{exportStatus:{state:'done',label:'File saved',startedAt:-5000,finishedAt:-1000,format:'md'}},handle:req=>req.type==='BEGIN_EXPORT'?{ok:false,error:'Please wait for the page to finish loading.'}:undefined});
   await p.clock.tickAsync(10);p.$('exportButton').click();await p.clock.tickAsync(10);
   assert.equal(p.$('errorBox').hidden,false);assert.match(p.$('error').textContent,/Please wait/);assert.equal(p.$('exportButton').disabled,false);p.close();
 });

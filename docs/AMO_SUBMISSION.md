@@ -1,5 +1,7 @@
 # Mozilla Add-ons submission notes
 
+**0.5.10 is Mozilla-signed (December 24, 2026).** The 47 runtime files match the signing build, allowing for manifest formatting. The [submission record](AMO_SUBMISSION-v0.5.10.md) includes checksums, verification and build instructions. Install from the [0.5.10 release](https://github.com/vaulthunt3r/dialogue-export/releases/tag/v0.5.10).
+
 **0.5.9 is Mozilla-signed (November 27, 2026).** All 46 runtime files match the tested submission, allowing equivalent manifest formatting and five added signature files only. The [submission record](AMO_SUBMISSION-v0.5.9.md) covers matching source, byte-identical reproduction and 318 automated tests. Permissions and host scopes are unchanged from 0.5.8. Install from the [0.5.9 release](https://github.com/vaulthunt3r/dialogue-export/releases/tag/v0.5.9). The exact submitted source is preserved as `Dialogue-Export-v0.5.9-AMO-source.zip`.
 
 **0.5.8 is Mozilla-signed (November 25, 2026).** All 46 runtime files match the submitted package, allowing manifest formatting only. The [submission record](AMO_SUBMISSION-v0.5.8.md) covers reproduction, the new `scripting` permission, unchanged host scope, 295 automated tests and the maintainer's successful 66-part image export. Install from the [0.5.8 release](https://github.com/vaulthunt3r/dialogue-export/releases/tag/v0.5.8). The exact submitted source is preserved as `Dialogue-Export-v0.5.8-AMO-source.zip`.

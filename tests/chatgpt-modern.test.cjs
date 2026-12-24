@@ -31,6 +31,25 @@ function fixture(html, url = 'https://chatgpt.com/c/fixture') {
     close() { w.dispatchEvent(new w.Event('pagehide')); clock.uninstall(); w.close(); } };
 }
 
+test('role-only turns and scoped search units keep explicit authors without duplicate bubbles or sidebars', async () => {
+  const f = fixture(`<nav><div data-conversation-role="assistant">Preview</div></nav>
+    <div data-thread-find-target="conversation">
+      <div data-chatgpt-search-unit-key="turn0:user" data-chatgpt-search-message-ids="q1">Question</div>
+      <div data-chatgpt-search-message-ids='["a1"]' data-chatgpt-search-unit-key="turn0:assistant">
+        <div data-conversation-role="assistant">First</div>
+      </div>
+      <div data-conversation-role="assistant" data-message-id="a2">Second</div>
+      <div data-conversation-role="user">${user('q2', 'Next')}</div>
+      <div hidden data-conversation-role="assistant">Other conversation</div>
+    </div>`);
+  try {
+    const messages = f.extractor.snapshot({ includeSourceIds: true });
+    assert.deepEqual(copy(messages.map(m => [m.role, m.sourceMessageId, m.text])), [
+      ['user', 'q1', 'Question'], ['assistant', 'a1', 'First'], ['assistant', 'a2', 'Second'], ['user', 'q2', 'Next']
+    ]);
+  } finally { f.close(); }
+});
+
 test('reported modern markup detects both authors and preserves content without picker controls', async () => {
   const f = fixture(user('q9', 'Question <a href="https://example.com">link</a>') + assistant('a2', 'Hello <code>world</code>'));
   try {

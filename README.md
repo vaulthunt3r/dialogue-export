@@ -6,9 +6,9 @@
 
 A Firefox extension for exporting a conversation to **TXT, Markdown, HTML, JSON or PDF**, and saving multiple ChatGPT conversations in a **ZIP archive**. Compact monochrome controls, readable output and local processing.
 
-**[Install 0.5.9 — Mozilla-signed XPI](https://github.com/vaulthunt3r/dialogue-export/releases/download/v0.5.9/Dialogue-Export-v0.5.9-signed.xpi)** · [All release files](https://github.com/vaulthunt3r/dialogue-export/releases/tag/v0.5.9) · [What's new](docs/RELEASE-v0.5.9.md)
+**[Install 0.5.10 — Mozilla-signed XPI](https://github.com/vaulthunt3r/dialogue-export/releases/download/v0.5.10/Dialogue-Export-v0.5.10-signed.xpi)** · [All release files](https://github.com/vaulthunt3r/dialogue-export/releases/tag/v0.5.10) · [What's new](docs/RELEASE-v0.5.10.md)
 
-**New in 0.5.9:** fixes for saved image references and prompt cards, expanded static layouts and citations, preserved status icons and thin separators. No new permissions. [Release notes and validation](docs/RELEASE-v0.5.9.md) · [Signing record](docs/AMO_SUBMISSION-v0.5.9.md).
+**New in 0.5.10** — ChatGPT HTML export keeps going when a card or image is unavailable. It can save a verified page element as a PNG, download images in parallel and remember a subfolder in Firefox downloads. No new permissions. [Release notes and validation](docs/RELEASE-v0.5.10.md) · [Signing record](docs/AMO_SUBMISSION-v0.5.10.md).
 
 ## See it in a minute
 
@@ -33,7 +33,7 @@ English titles and original music, with English captions and Russian subtitles o
 
 Version 0.5.6 adds direct reading of saved ChatGPT conversation data using your existing session. Supported **All messages → TXT/MD/HTML/PDF** exports no longer need to scroll the page to collect messages. The reader checks the conversation identity and follows the current response branch.
 
-In **0.5.8**, direct reading also covers single-chat JSON and available saved Working / Thinking records. Saved ChatGPT conversations no longer switch to automatic page scrolling: unsupported content or an unavailable response stops with an explanation. Temporary chats, selected messages and Gemini retain their page readers. The internal ChatGPT API can change, so direct export is not guaranteed for every conversation.
+Direct reading also covers single-chat JSON and available saved Working / Thinking records. Saved ChatGPT conversations never switch to automatic page scrolling. In HTML, unsupported elements are recovered where possible and remaining gaps are marked. Temporary chats, selected messages and Gemini retain their page readers. The internal ChatGPT API can change, so direct export is not guaranteed for every conversation.
 
 During user testing, a conversation containing **over 35,000 Markdown lines** exported quickly and completely; TXT, HTML and PDF were also confirmed. This is a user-reported result, not a controlled speed benchmark or a guarantee for every chat.
 
@@ -45,17 +45,47 @@ Supported ChatGPT thumbnail cards retain their layout, badges and links in HTML/
 
 Version **0.5.8** builds supported static cards and SVG diagrams directly from saved data, including repeated rows, calculated labels and proportional bars, even when the content is not loaded on the page. Image components use explicit URLs or exact saved references, including nested `image_group` results. Direct OpenAI previews use the extension's existing background download permission, avoiding page CORS failures; an explicitly saved supported preview is preferred over its original third-party image URL. When the normalized image list contains such previews, permission is checked before image downloading begins. Missing access can be enabled from the export menu, then export restarted. Unsupported cards can still use an already loaded, verified page node; they never trigger a scan of a saved chat. Success and error notices disappear after five seconds; the last error and structural diagnostic remain accessible in the export menu. Missing citation metadata is labelled without dropping surrounding text. See [release notes and limits](docs/RELEASE-v0.5.8.md).
 
-In 0.5.8, Stop or an image-embedding error offers **Save collected / Discard** for direct HTML/PDF. Complete messages already prepared can be saved as a clearly marked partial export; the unfinished message is excluded. The choice remains available in the export menu. Already downloaded files remain after discarding. This is not resumable after a page reload.
+**Stop** offers **Save collected / Discard** for direct HTML/PDF. Complete messages already prepared can be saved as a clearly marked partial export. The unfinished message is excluded. The choice remains available in the export menu. Already downloaded files remain after discarding. This is not resumable after a page reload.
 
-Version 0.5.8 retries temporary image failures up to three attempts and obtains a fresh download link for each attempt when ChatGPT supplies a file reference. Completed images are retained. Stop also cancels retry waits; a persistent failure still offers Save collected / Discard. This does not establish that every unavailable image can be recovered.
+Temporary image failures get up to three attempts with a fresh download link each time ChatGPT supplies a file reference. Completed images are retained. **Stop** also cancels retry waits. If an image remains unavailable, ChatGPT HTML marks the gap and continues. Direct PDF can offer a partial save.
 
 Large direct HTML/PDF exports can split into numbered parts. HTML parts download sequentially. PDF opens a print page; select **Save as PDF** and print each part separately. **Compact PDF pagination** removes message boxes in print so text can flow across pages with fewer large gaps. It does not change the on-screen HTML layout.
+
+### ChatGPT HTML recovery in 0.5.10
+
+For a saved ChatGPT conversation, choose **All messages → HTML**. The export can start before the page displays the messages. If a card cannot be reconstructed, the extension can still use a loaded answer whose ID, author and position match the saved branch. Page elements with conflicting IDs are excluded from matching. If a card has no verified match, HTML keeps the available saved content, marks unsupported elements or missing images, and continues with later messages. Selected messages and temporary ChatGPT chats also mark unavailable page images.
+
+When you export from the menu on the page, progress and **Stop** temporarily replace the menu. Once the export finishes, the menu returns with the same format, file name and message selection. You can start another export immediately.
+
+For TXT, Markdown, HTML and JSON, leave **Firefox downloads** blank to use the download folder configured in Firefox. To choose a subfolder before starting, enter a relative path such as `Chats/Work`. The menu remembers it locally. Clear it to return to the main folder. Firefox saves single files and all numbered HTML parts there without an extra prompt. The extension waits for Firefox to confirm completion. PDF still uses the print dialog. Choose **Show in folder** in the export menu to locate the file or the last saved part. The button is available until the next export or page reload.
+
+HTML renders common icons locally. An unfamiliar icon can appear as a short text label. If a card uses an unsupported visual style, the export keeps its content and applies the supported styles. Image groups use the saved results for that message. A missing or ambiguous image is marked where it belongs.
+
+For saved ChatGPT HTML, a gallery with `refs` uses explicit image IDs or a matching ordered set of references in that reply. When several galleries reuse an ID, the exporter checks the matching gallery first. A missing image leaves a gap in its own position. An exact search query can also identify an image in a saved result without reading the compiled layout. The exporter never runs a new image search. Unrecognized layout containers can retain nested text and captions. For missing card text and pictures, the exporter checks the same reply's saved Markdown and any verified copy already on the page. It can fill individual gaps while preserving working links, code and pictures. When the evidence conflicts, the HTML marks the missing content. Recovery is automatic and diagnostics remain local.
+
+If a saved ChatGPT card, gallery image or visual reference still has a gap, HTML export can match the surrounding text and the element inside the same loaded answer. With **AI response images** enabled, the extension renders that element locally as an embedded PNG. It works outside the visible area while the element remains mounted. No tab capture or scrolling is needed. Interactive controls, animations, remote backgrounds and some page styles may be absent. If the element is missing, changes during capture or cannot be matched, the exporter keeps the available content or a notice and continues.
+
+Direct HTML export can download up to four images at once, including previews and images in different messages. A slow image can retry while the others finish. Matching references share a download within the same part. The extension preserves message and image order, the existing timeouts and up to three attempts per image. The slowest image can still delay saving the file.
+
+When ChatGPT still marks an answer as in progress or interrupted after a later user message, HTML keeps its saved content and links to the earlier snapshot in a separate note. A matching loaded answer can supply text or an embedded image when the saved answer is empty. A longer version can also supply missing text if it begins with all the saved plain text. The note stays visible because the extension cannot verify that the response is complete.
+
+A blank response still marked `in_progress` after a later question can be a leftover from generation. HTML first checks for saved text, attachments and a matching reply already loaded on the page. It skips any remaining empty entry, keeps the answer, images and activity belonging to that question, and renumbers the messages. If only the question or its activity remains, the question is marked **No saved reply text**.
+
+An active last reply is marked **In-progress snapshot**, even if hidden records follow it. Empty interrupted answers, failures, unrecognized statuses and unfinished Working or Thinking records still produce warnings. Export again after generation finishes to capture the rest.
+
+For inline references, the exporter reads saved links, file names, entity labels and explicit alternative text. If a reference remains unknown, it can use a matching loaded answer that preserves the surrounding text. When no reliable replacement is available, the HTML keeps the surrounding text and marks the gap.
+
+When an answer repeats a marker, HTML uses the saved offsets or the order of its matching records if no offsets are given and the counts agree. Literal examples in code do not consume records. For a single-part marker with an explicit alternative and its own URL list, the exporter can preserve a caption or valid HTTP(S) links without fetching those destinations. It treats an empty record with no other payload inside prose as a separator. Ambiguous matches and unrecognized payloads still use the recovery path.
+
+ChatGPT HTML numbers messages in export order. The warning summary links to each affected message in the file. A multiplier such as **#153 ×2** indicates two warnings in one message. Numbering continues across parts. **Copy diagnostic** includes a limited sample of positions, codes and reference categories. It omits conversation text, URLs and reference IDs. If Firefox denies image access, **Allow image access** and retry to include available previews.
+
+Export still stops if the saved conversation cannot be read or verified, if the page changes during export, or if a document exceeds a hard resource limit. **Stop** still offers to save completed messages. PDF and history ZIP keep their existing handling of unsupported content.
 
 ### How single-chat export works
 
 For a saved ChatGPT chat, **All messages** reads its saved data with your existing session and follows the current branch. The extension normalizes messages, renders ordinary Markdown and supported static cards/SVG locally, then prepares enabled images. It checks known OpenAI preview permission early, resolves file links, validates downloads and retries temporary failures without discarding the completed prefix.
 
-Large HTML/PDF exports stage numbered parts locally to limit memory. HTML downloads the parts sequentially; PDF opens a print view. Stop or a persistent image failure offers a clearly labelled partial save of complete messages. Unsupported saved content stops with an explanation instead of starting a page scan. Selected messages, temporary chats and Gemini keep their page readers. [Mechanism, failure causes and limits](docs/RELEASE-v0.5.8.md#how-export-works-now).
+Large HTML/PDF exports stage numbered parts locally to limit memory. HTML downloads the parts sequentially. PDF opens a print view. If the saved conversation or its branch cannot be verified, the extension stops and explains the problem. [HTML recovery and limits](docs/RELEASE-v0.5.10.md).
 
 ### Several chats, one ZIP workflow
 
@@ -94,7 +124,7 @@ Processing takes place in Firefox. There are no developer uploads, analytics or 
 
 ## Development and acknowledgments
 
-From the source archive, run `npm ci --ignore-scripts` and `npm test`. Runtime files are readable JavaScript plus a pinned local Markdown parser. [Reproduction and packaging instructions](docs/AMO_SUBMISSION-v0.5.8.md) document the submitted package; the [release notes](docs/RELEASE-v0.5.8.md) summarize validation. For a temporary Firefox installation, extract the runtime ZIP and load its `manifest.json` through `about:debugging#/runtime/this-firefox`.
+For the 0.5.10 signing build, follow the [reproduction and packaging instructions](docs/AMO_SUBMISSION-v0.5.10.md). From the source archive, run `npm ci --ignore-scripts` and `npm test` for the development checks. For a temporary Firefox installation, extract the runtime ZIP and load its `manifest.json` through `about:debugging#/runtime/this-firefox`.
 
 The direct-reading approach was inspired by **[John2022 / ChatGPT Conversation Export](https://github.com/John2022/chatgpt-conversation-export)**. Thank you for demonstrating the benefit of retrieving conversation data directly. Dialogue Export combines direct reading with its existing page collector, validation, output formats and archive workflow. [markdown-it](https://github.com/markdown-it/markdown-it) handles Markdown rendering locally; dependency and icon notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

@@ -14,6 +14,59 @@ function fixture() {
   for (const file of ['shared/vendor/markdown-it.js', 'content/components.js', 'content/markdown.js', 'content/api-media.js', 'content/chatgpt-api.js']) w.eval(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'));
   return { w, close: () => w.close() };
 }
+// Match the reported 23-message export. The third link expires, and the
+// fourth download should finish while the third gets its fresh link.
+test('direct HTML overlaps four downloads across messages and retries only the failed one in order', async () => {
+  const f = fixture(), clock = FakeTimers.withGlobal(f.w).install({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  try {
+    const raw = { conversation_id: ID, current_node: null, mapping: {} };
+    const positions = [2, 7, 14, 20];
+    for (let n = 1; n <= 23; n++) {
+      const id = 'm' + n, number = positions.indexOf(n) + 1;
+      const parts = ['Message ' + n];
+      if (number) parts.push({ content_type: 'image_asset_pointer', asset_pointer: 'sediment://img' + number });
+      raw.mapping[id] = { id, parent: raw.current_node, message: { id, author: { role: 'user' },
+        status: 'finished_successfully', content: { content_type: 'multimodal_text', parts } } };
+      raw.current_node = id;
+    }
+    const links = [], downloads = [], done = [];
+    const delay = ms => new Promise(resolve => f.w.setTimeout(resolve, ms));
+    f.w.fetch = async (url, init) => {
+      if (url.endsWith('/session')) return json({ accessToken: 'PRIVATE_TOKEN' });
+      if (url.endsWith('/conversation/' + ID)) return json(raw);
+      const link = url.match(/attachment\/img(\d)\/download$/);
+      if (link) {
+        const id = link[1];
+        links.push(id);
+        await delay(100);
+        return json({ download_url: 'https://images.example.com/' + id + '?version=' + links.filter(n => n === id).length });
+      }
+      assert.equal(init.headers.authorization, undefined);
+      const id = new global.URL(url).pathname.slice(1);
+      downloads.push(id);
+      await delay(id === '4' ? 1200 : 1000);
+      if (url.endsWith('3?version=1')) return new Response('Expired', { status: 403 });
+      done.push(id);
+      return new Response(Buffer.concat([png, Buffer.from(id)]));
+    };
+    const pending = f.w.ChatArchiveApi.collect({ outputFormat: 'html' }, () => {});
+    await clock.runAllAsync();
+    const { data } = await pending;
+    assert.deepEqual(links, ['1', '2', '3', '4', '3']);
+    assert.deepEqual(downloads, links);
+    assert.deepEqual(done, ['1', '2', '4', '3']);
+    assert.equal(data.messages.length, 23);
+    assert.equal(data.embeddedImages, 4);
+    assert.equal(data.htmlWarnings, undefined);
+    for (let i = 0; i < positions.length; i++) {
+      const bytes = Buffer.concat([png, Buffer.from(String(i + 1))]);
+      assert.ok(data.messages[positions[i] - 1].html.includes(bytes.toString('base64')));
+    }
+    assert.equal(clock.now, 2700);
+    assert.equal(clock.countTimers(), 0);
+  } finally { clock.uninstall(); f.close(); }
+});
+
 // Reproduces only the reported counts/index, using synthetic text and image bytes.
 function largeChat() {
   const raw = { conversation_id: ID, current_node: null, mapping: {} };
@@ -59,38 +112,44 @@ test('a transient failure at image 156 resumes all 478 images and 672 messages w
   } finally { f.close(); }
 });
 
-test('a permanent failure at image 156 stops after three attempts and retains exactly 282 messages and 155 images', { timeout: 15000 }, async () => {
+test('a permanent failure at image 156 keeps all 672 messages and the remaining 477 images', { timeout: 15000 }, async () => {
   const f = fixture(); try {
     const state = mockLarge(f, true);
-    await assert.rejects(state.run(), error => {
-      assert.equal(error.imageEmbedFailed, true);
-      assert.equal(error.partialData.partialExport.messages, 282); assert.equal(error.partialData.partialExport.totalMessages, 672);
-      assert.equal(error.partialData.embeddedImages, 155);
-      assert.equal(error.mediaDiagnostic.image, 156); assert.equal(error.mediaDiagnostic.total, 478);
-      assert.equal(error.mediaDiagnostic.messagePosition, 283); assert.equal(error.mediaDiagnostic.attempts, 3);
-      assert.equal(error.mediaDiagnostic.referenceKind, 'sediment'); assert.equal(error.mediaDiagnostic.phase, 'download');
-      assert.equal(error.mediaDiagnostic.download.code, 'IMAGE_NETWORK_ERROR'); assert.equal(error.mediaDiagnostic.download.requestStage, 'request');
-      assert.doesNotMatch(JSON.stringify(error.mediaDiagnostic), /PRIVATE|https:|image156|m283/);
-      return true;
-    });
-    assert.equal(state.reads.get(156), 3); assert.equal(state.reads.has(157), false);
-    assert.deepEqual(state.stages.flatMap(part => Array.from(part.messages, m => m.id)), Array.from({length:282},(_,i)=>`m${i+1}`));
+    const { data } = await state.run();
+    assert.equal(data.partialExport, undefined);
+    assert.equal(data.embeddedImages, 477);
+    assert.equal(data.multipart.messages, 672);
+    const report = data.mediaDiagnostic;
+    assert.equal(report.image, 156); assert.equal(report.total, 478);
+    assert.equal(report.messagePosition, 283); assert.equal(report.attempts, 3);
+    assert.equal(report.referenceKind, 'sediment'); assert.equal(report.phase, 'download');
+    assert.equal(report.download.code, 'IMAGE_NETWORK_ERROR'); assert.equal(report.download.requestStage, 'request');
+    assert.doesNotMatch(JSON.stringify(report), /PRIVATE|https:|image156|m283/);
+    assert.equal(state.reads.get(156), 3); assert.equal(state.reads.get(157), 1);
+    const messages = state.stages.flatMap(part => Array.from(part.messages));
+    assert.deepEqual(messages.map(m => m.id), Array.from({length:672},(_,i)=>`m${i+1}`));
+    assert.equal(messages[282].htmlWarnings.IMAGE_NETWORK_ERROR, 1);
+    assert.match(messages[282].html, /Image unavailable/);
+    assert.equal(messages.filter(m => m.html.includes('data:image/png')).length, 477);
+    assert.equal(data.htmlWarnings.examples[0].messagePosition, 283);
   } finally { f.close(); }
 });
 
 test('Stop during retry backoff cancels the wait and preserves completed messages', { timeout: 3000 }, async () => {
   const f = fixture(); try {
-    let stopped = false, failures = 0;
+    let stopped = false;
+    const failures = [];
     f.w.fetch = async url => {
       if (url.endsWith('/session')) return json({});
       if (url.endsWith(`/conversation/${ID}`)) return json(largeChat());
-      if (url.endsWith('/download')) return json({ download_url: 'https://images.example.com/failure.png' });
-      failures++; throw TypeError('Unavailable');
+      if (url.endsWith('/download')) return json({ download_url: url.replace('/download', '/failure.png') });
+      failures.push(url); throw TypeError('Unavailable');
     };
     await assert.rejects(f.w.ChatArchiveApi.collect({ outputFormat:'html' }, () => { if (stopped) { const e=Error('Stopped');e.exportStopped=true;throw e; } }, (percent,label) => { if (/Retrying image/.test(label)) f.w.setTimeout(()=>{stopped=true;},10); }, async()=>{}), error => {
       assert.equal(error.exportStopped,true); assert.equal(error.partialData.partialExport.messages,127); return true;
     });
-    assert.equal(failures,1);
+    assert.equal(failures.length, 4);
+    assert.equal(new Set(failures).size, 4, 'no request was retried after Stop');
   } finally { f.close(); }
 });
 
@@ -111,7 +170,9 @@ test('an expired signed image URL is refreshed, while a missing reference fails 
       };
       if(status===403){const result=await f.w.ChatArchiveApi.collect({outputFormat:'html'},()=>{});assert.equal(result.data.embeddedImages,1);assert.equal(references,2);assert.equal(downloads,2);}
       else {
-        await assert.rejects(f.w.ChatArchiveApi.collect({outputFormat:'html'},()=>{}),error=>{assert.equal(error.mediaDiagnostic.attempts,1);assert.equal(error.mediaDiagnostic.download.httpStatus,404);assert.equal(error.mediaDiagnostic.phase,'reference');return true;});
+        const { data } = await f.w.ChatArchiveApi.collect({outputFormat:'html'},()=>{});
+        assert.equal(data.mediaDiagnostic.attempts,1);assert.equal(data.mediaDiagnostic.download.httpStatus,404);
+        assert.equal(data.mediaDiagnostic.phase,'reference');assert.match(data.messages.at(-1).html,/Image unavailable/);
         assert.equal(references,1);assert.equal(downloads,0);
       }
     }finally{f.close();}

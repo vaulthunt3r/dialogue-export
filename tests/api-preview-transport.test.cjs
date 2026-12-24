@@ -49,6 +49,60 @@ test('the direct bridge cannot proxy arbitrary hosts, paths, credentials or prot
   }finally{f.close();}
 });
 
+test('an occupied preview reader can retry while duplicate and failed images keep their positions', async () => {
+  const f = fixture(), clock = FakeTimers.withGlobal(f.w).install({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const reads = [];
+    const raw = rawGallery([1, 2, 1, 3].map(n => ({ thumbnail_url: preview + n })));
+    f.w.fetch = async url => url.endsWith('/session') ? json({}) : json(raw);
+    f.w.browser = { runtime: { sendMessage: async request => {
+      if (request.type === 'IMAGE_ACCESS_CHECK') return { ok: true, granted: true };
+      const id = request.url.slice(-1);
+      reads.push(id);
+      if (reads.length === 1) return { ok: false, code: 'IMAGE_FETCH_BUSY' };
+      if (id === '2') return { ok: false, code: 'IMAGE_HTTP_ERROR', diagnostic: { httpStatus: 404 } };
+      return { ok: true, image };
+    } } };
+    const pending = f.w.ChatArchiveApi.collect({ outputFormat: 'html' }, () => {});
+    await clock.tickAsync(501);
+    const { data } = await pending;
+    assert.deepEqual(reads, ['1', '2', '3', '1']);
+    assert.equal(data.embeddedImages, 3);
+    assert.equal(data.mediaDiagnostic.image, 2);
+    assert.equal(data.mediaDiagnostic.download.httpStatus, 404);
+    assert.equal(data.htmlWarnings.total, 1);
+    assert.match(data.messages[0].html, /Before.*data:image.*Image unavailable.*data:image.*data:image.*After/s);
+    assert.equal(clock.countTimers(), 0);
+  } finally { clock.uninstall(); f.close(); }
+});
+
+test('parallel preview downloads share repeated URLs and Stop cancels every pending ID', async () => {
+  const f = fixture(), clock = FakeTimers.withGlobal(f.w).install({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  try {
+    const reads = [], cancels = [];
+    let stopped = false;
+    f.w.browser = { runtime: { sendMessage: async request => {
+      if (request.type === 'IMAGE_ACCESS_CHECK') return { ok: true, granted: true };
+      if (request.type === 'PAGE_IMAGE_READ') { reads.push(request); return new Promise(() => {}); }
+      if (request.type === 'PAGE_IMAGE_CANCEL') cancels.push(request.id);
+      return { ok: true };
+    } } };
+    const raw = rawGallery([1, 2, 1, 3].map(n => ({ thumbnail_url: preview + n })));
+    f.w.fetch = async url => url.endsWith('/session') ? json({}) : json(raw);
+    const pending = f.w.ChatArchiveApi.collect({ outputFormat: 'html' }, () => {
+      if (stopped) throw Object.assign(new Error('Stopped'), { exportStopped: true });
+    });
+    const rejected = assert.rejects(pending, error => error.exportStopped && !error.partialData);
+    await clock.tickAsync(0);
+    assert.deepEqual(reads.map(r => r.url), [preview + '1', preview + '2', preview + '3']);
+    stopped = true;
+    await clock.tickAsync(110);
+    await rejected;
+    assert.deepEqual(cancels.sort(), reads.map(r => r.id).sort());
+    assert.equal(clock.countTimers(), 0);
+  } finally { clock.uninstall(); f.close(); }
+});
+
 test('Stop and the bridge deadline cancel the owning image request and clear their timers',async()=>{
   for(const stop of [true,false]){
     const f=fixture(),clock=FakeTimers.withGlobal(f.w).install({toFake:['setTimeout','clearTimeout']});
@@ -116,7 +170,7 @@ test('image 156 is checked before the first of 478 downloads; granting access pe
       assert.equal(init.credentials,'omit');assert.equal(init.headers.authorization,undefined);
       reads.set(url,(reads.get(url)||0)+1);return new Response(png);
     };
-    await assert.rejects(f.w.ChatArchiveApi.collect({outputFormat:'html'},()=>{},()=>{},async p=>parts.push(p)),error=>{
+    await assert.rejects(f.w.ChatArchiveApi.collect({outputFormat:'pdf'},()=>{},()=>{},async p=>parts.push(p)),error=>{
       assert.equal(error.mediaDiagnostic.phase,'permission');assert.equal(error.mediaDiagnostic.image,156);
       assert.equal(error.mediaDiagnostic.messagePosition,282);assert.equal(error.mediaDiagnostic.total,478);
       assert.equal(error.mediaDiagnostic.attempts,0);assert.equal(error.mediaDiagnostic.download.code,'IMAGE_PERMISSION_REQUIRED');
@@ -124,7 +178,12 @@ test('image 156 is checked before the first of 478 downloads; granting access pe
     });
     assert.equal(reads.size,0);assert.equal(references.length,0);assert.equal(parts.length,0);
     assert.deepEqual(sent.map(r=>r.type),['IMAGE_ACCESS_CHECK']);
-    granted=true;sent.length=0;
+    const skipped=await f.w.ChatArchiveApi.collect({outputFormat:'html'},()=>{},()=>{},async p=>parts.push(p));
+    assert.equal(skipped.data.multipart.messages,670);assert.equal(skipped.data.embeddedImages,477);
+    assert.equal(skipped.data.mediaDiagnostic.download.code,'IMAGE_PERMISSION_REQUIRED');
+    assert.match(parts.flatMap(p=>Array.from(p.messages))[281].html,/Image unavailable/);
+    assert.equal(sent.some(r=>r.type==='PAGE_IMAGE_READ'),false);
+    granted=true;sent.length=0;parts.length=0;reads.clear();
     const result=await f.w.ChatArchiveApi.collect({outputFormat:'html'},()=>{},()=>{},async p=>parts.push(p));
     assert.equal(result.data.multipart.messages,670);assert.equal(result.data.embeddedImages,478);
     assert.deepEqual(parts.flatMap(p=>Array.from(p.messages,m=>m.id)),Array.from({length:670},(_,i)=>'m'+(i+1)));
